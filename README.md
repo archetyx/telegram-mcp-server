@@ -1,3 +1,5 @@
+
+
 # Telegram MCP Server
 
 > Remote control AI coding assistants (Claude Code / Codex) via Telegram
@@ -60,13 +62,13 @@ This will:
 ### Verify Installation
 
 ```bash
-# Check version (should be 0.2.1 or higher)
+# Check version (should be 0.2.4 or higher)
 uvx telegram-mcp-server@latest --version
 ```
 
 **Expected output**:
 ```
-telegram-mcp-server version 0.2.1
+telegram-mcp-server version 0.2.4
 https://github.com/batianVolyc/telegram-mcp-server
 ```
 
