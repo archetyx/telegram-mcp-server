@@ -1,123 +1,82 @@
-"""Main entry point for Telegram MCP Server"""
-import sys
-import os
-import logging
+"""Entry point for running Telegram MCP Server (`python -m telegram_mcp_server`)."""
+
+from __future__ import annotations
+
 import asyncio
-from mcp.server.stdio import stdio_server
+import logging
+import sys
 
-from . import config
-from .server import server
-from .bot import setup_bot
-
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('/tmp/telegram-mcp-server.log'),
-        logging.StreamHandler(sys.stderr)
-    ]
-)
+from .bot import TelegramBotHub
+from .config import Settings, load_settings
+from .daemon import configure_logging
+from .leader import run_with_leader_election
+from .server import create_mcp_server
+from .storage import StateStore
+from .telegram_api import TelegramClient
 
 logger = logging.getLogger(__name__)
 
 
-async def run_telegram_bot():
-    """Run Telegram bot asynchronously (only if not already running)"""
+async def run_mcp_server(
+    *,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    enable_bot: bool = True,
+    settings: Settings | None = None,
+) -> None:
+    """Run MCP server (stdio or streamable-http) alongside resilient Bot leader election."""
+    configure_logging(to_stderr=True)
+    cfg = settings or load_settings()
+    store = StateStore()
+    api = TelegramClient(cfg.bot_token, store=store)
+    mcp, runtime = create_mcp_server(cfg, store, api)
+
+    stop_event = asyncio.Event()
+    bot_task: asyncio.Task[None] | None = None
+
+    if enable_bot and cfg.bot_token and cfg.primary_chat_id:
+        bot_hub = TelegramBotHub(cfg, store, api)
+
+        async def _leader_fn() -> None:
+            await bot_hub.run_polling(stop_event=stop_event)
+
+        bot_task = asyncio.create_task(
+            run_with_leader_election(_leader_fn, stop_event=stop_event),
+            name="telegram-bot-failover",
+        )
+    elif enable_bot:
+        logger.warning(
+            "Telegram credentials not configured; MCP server started without Telegram Bot polling. "
+            "Run `telegram-mcp-server setup`."
+        )
+
     try:
-        config.validate_config()
-    except ValueError as e:
-        logger.error(f"Configuration error: {e}")
-        logger.error("Telegram bot will not start. MCP server will continue without Telegram integration.")
-        return
-
-    # Check if another bot instance is already running
-    import socket
-    lock_file = "/tmp/telegram-mcp-bot.lock"
-
-    try:
-        # Try to create lock file
-        if os.path.exists(lock_file):
-            # Check if the process is still running
-            with open(lock_file, 'r') as f:
-                old_pid = f.read().strip()
-
-            # Check if process exists
-            try:
-                os.kill(int(old_pid), 0)  # Check if process exists
-                logger.info(f"Telegram bot already running in another process (PID: {old_pid})")
-                logger.info("This MCP server instance will use shared storage without starting bot")
-                return
-            except OSError:
-                # Process doesn't exist, remove stale lock
-                os.remove(lock_file)
-
-        # Write our PID to lock file
-        with open(lock_file, 'w') as f:
-            f.write(str(os.getpid()))
-
-        logger.info("Starting Telegram bot (first instance)...")
-
-        # Setup bot
-        bot_app = setup_bot(config.TELEGRAM_BOT_TOKEN)
-
-        # Set global telegram_bot reference
-        from . import server as server_module
-        server_module.telegram_bot = bot_app
-
-        # Initialize and start bot
-        try:
-            async with bot_app:
-                await bot_app.initialize()
-                await bot_app.start()
-                await bot_app.updater.start_polling(allowed_updates=None)
-                # Keep bot running
-                while True:
-                    await asyncio.sleep(1)
-        except Exception as e:
-            logger.error(f"Telegram bot error: {e}", exc_info=True)
-        finally:
-            # Remove lock file on exit
-            if os.path.exists(lock_file):
-                os.remove(lock_file)
-
-    except Exception as e:
-        logger.error(f"Bot startup error: {e}", exc_info=True)
-
-
-async def main():
-    """Main entry point"""
-    logger.info("Starting Telegram MCP Server...")
-
-    # Create task for Telegram bot
-    bot_task = asyncio.create_task(run_telegram_bot())
-
-    # Give bot time to start
-    await asyncio.sleep(2)
-
-    # Run MCP server (stdio)
-    logger.info("Starting MCP stdio server...")
-    try:
-        async with stdio_server() as (read_stream, write_stream):
-            await server.run(
-                read_stream,
-                write_stream,
-                server.create_initialization_options()
-            )
+        if transport == "http":
+            logger.info("Starting MCP Streamable HTTP server on http://%s:%d/mcp", host, port)
+            await mcp.run_streamable_http_async(host=host, port=port)
+        else:
+            logger.info("Starting MCP stdio server...")
+            await mcp.run_stdio_async()
     finally:
-        # Cancel bot task on exit
-        bot_task.cancel()
-        try:
-            await bot_task
-        except asyncio.CancelledError:
-            pass
+        stop_event.set()
+        if bot_task is not None:
+            bot_task.cancel()
+            try:
+                await bot_task
+            except asyncio.CancelledError:
+                pass
+        await runtime.shutdown()
+
+
+def main() -> None:
+    from .cli import main as cli_main
+
+    cli_main()
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        main()
     except KeyboardInterrupt:
-        logger.info("Shutting down...")
-    except Exception as e:
-        logger.error(f"Fatal error: {e}", exc_info=True)
-        sys.exit(1)
+        sys.exit(0)

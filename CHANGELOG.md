@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-11-30
+
+### Major Architectural Refactor (100% Pure Official MCP Remote Control Hub)
+
+#### Added
+- **MCP 2.x Native Server (`mcp>=2.0.0`)** supporting both `stdio` and `streamable-http` transports, MCP `instructions`, `remote_control` Prompt, and read-only `telegram://sessions` Resource.
+- **ToS-Compliant by Design**: 100% pure official MCP protocol — zero OAuth credential handling, zero third-party CLI subprocess wrapping, zero cross-agent orchestration.
+- **Full 6-Surface Client Support**:
+  - Antigravity Desktop App / IDE / `agy` CLI (`~/.gemini/config/mcp_config.json`, `.agents/mcp_config.json`)
+  - Claude Code CLI / Desktop App (`~/.claude.json`, `.mcp.json`, `~/.claude/settings.json`)
+  - Claude Desktop Chat/Cowork App (OS-specific `claude_desktop_config.json`)
+  - Codex Desktop App / `codex` CLI (`~/.codex/config.toml`, `.codex/config.toml`)
+- **Dedicated Background Hub Daemon (`telegram-mcp-server daemon start|stop|status|logs|run`)** with optional `--http` shared MCP endpoint.
+- **8 Focused Core MCP Tools**:
+  - `telegram_register_session` (explicit workspace binding for Desktop Apps)
+  - `telegram_report` (unified structured reporting + 1–6 dynamic action buttons + auto-chunking)
+  - `telegram_ask` (atomic question / decision / approval + wait with 15s MCP progress heartbeats)
+  - `telegram_wait` (0.5s local wakeup + desktop-safe chunked continuation)
+  - `telegram_check_inbox` (non-blocking mid-task inbox check)
+  - `telegram_send_code`, `telegram_send_file`, `telegram_session_info`
+- **Companion Agent Skill (`skills/telegram-remote-control/SKILL.md`)** + `telegram-mcp-server install-skill` & `telegram-mcp-server doctor`.
+- **Interactive Telegram Dashboard (`/sessions`)** with one-tap switching, pruning, queue clearing (`/clear`), directory browser (`/ls`), renaming (`/rename`), and safe launch hints (`/launch`).
+- **Comprehensive automated test suite** (`tests/`).
+
+#### Fixed
+- Replaced race-prone JSON + `fcntl` storage with **SQLite WAL** atomic multi-process store (cross-platform Windows/macOS/Linux).
+- Replaced single-shot `/tmp/telegram-mcp-bot.lock` with **continuous atomic OS file-lock Leader Election & Automatic Failover**.
+- Added strict **Chat/User ID allowlist authorization** on all bot commands, messages, attachments, and callbacks.
+- Added **workspace path-traversal sandbox** on `/file` and `/ls`.
+- Fixed missing `asyncio` import in `/delete` (`/close`), dead reply/callback handlers, and Bot restart losing pinned active session.
+- Switched outbound formatting to **HTML-safe escaping with auto-chunking** and exact `message_id -> (session_id, question_id)` swipe-reply routing.
+
 ## [0.2.4] - 2024-10-22
 
 ### Fixed

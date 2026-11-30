@@ -37,8 +37,11 @@ ENV/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs & local state
 *.log
+*.db
+*.db-wal
+*.db-shm
 /tmp/
 
 # Config
@@ -51,12 +54,6 @@ settings.local.json
 .coverage
 htmlcov/
 demo/
-test_*.py
-
-# Distribution
-dist/
-build/
-*.egg-info/
 
 # Internal docs (not for open source)
 WORK_SESSION_RECORD.md

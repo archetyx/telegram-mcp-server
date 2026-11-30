@@ -1,6 +1,7 @@
 include README.md
+include README-CN.md
 include LICENSE
-include INSTALL.md
-include USAGE.md
+include CHANGELOG.md
 include requirements.txt
-recursive-include telegram_mcp_server *.py
+recursive-include telegram_mcp_server *.py *.md
+recursive-include skills *.md

@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-mcp-server"
-version = "0.2.4"
-description = "Remote control Claude Code via Telegram - MCP Server with Dynamic Buttons"
+version = "2.0.0"
+description = "Mobile Remote Control Hub via Telegram for Antigravity App/CLI, Claude Code App/CLI, and Codex App/CLI"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
     {name = "Ray Volcy", email = "volycu@gmail.com"}
 ]
-keywords = ["mcp", "telegram", "claude", "ai", "automation"]
+keywords = ["mcp", "telegram", "antigravity", "agy", "claude-code", "codex", "ai", "remote-control"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -21,30 +21,32 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Communications :: Chat",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=2.0.0",
     "python-telegram-bot>=21.0",
-    "httpx>=0.24.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.0.0",
     "toml>=0.10.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0",
-    "pytest-asyncio>=0.21.0",
-    "black>=23.0",
-    "ruff>=0.1.0",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23.0",
+    "black>=24.0",
+    "ruff>=0.4.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/batianVolyc/telegram-mcp-server"
-Documentation = "https://github.com/batianVolyc/telegram-mcp-server#readme"
-Repository = "https://github.com/batianVolyc/telegram-mcp-server"
-Issues = "https://github.com/batianVolyc/telegram-mcp-server/issues"
+Homepage = "https://github.com/archetyx/telegram-mcp-server"
+Documentation = "https://github.com/archetyx/telegram-mcp-server#readme"
+Repository = "https://github.com/archetyx/telegram-mcp-server"
+Issues = "https://github.com/archetyx/telegram-mcp-server/issues"
 
 [project.scripts]
 telegram-mcp-server = "telegram_mcp_server.cli:main"
@@ -53,11 +55,16 @@ telegram-mcp-server = "telegram_mcp_server.cli:main"
 packages = ["telegram_mcp_server"]
 
 [tool.setuptools.package-data]
-telegram_mcp_server = ["*.md"]
+telegram_mcp_server = ["*.md", "data/*.md"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
 
 [tool.black]
 line-length = 100
-target-version = ['py310']
+target-version = ["py310"]
 
 [tool.ruff]
 line-length = 100

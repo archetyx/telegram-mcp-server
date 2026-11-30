@@ -1,44 +1,52 @@
-# Telegram MCP Server
+# Telegram MCP Server v2.0
 
-> 通过 Telegram 远程控制 AI 编程助手（Claude Code / Codex）
+> **100% 纯官方 MCP 协议** · 零封号风险的 AI 编程助手移动远程控制中枢
+> 全面支持 **Antigravity Desktop App / `agy` CLI** · **Claude Code Desktop App / `claude` CLI** · **Claude Desktop** · **Codex Desktop App / `codex` CLI**
 
-[![PyPI](https://img.shields.io/pypi/v/telegram-mcp-server)](https://pypi.org/project/telegram-mcp-server/)
-[![Python](https://img.shields.io/pypi/pyversions/telegram-mcp-server)](https://pypi.org/project/telegram-mcp-server/)
-[![License](https://img.shields.io/github/license/batianVolyc/telegram-mcp-server)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![MCP](https://img.shields.io/badge/MCP-2.0-purple)](https://modelcontextprotocol.io/)
+[![ToS Safe](https://img.shields.io/badge/ToS-100%25%20Pure%20MCP-brightgreen)](#-安全与-tos-合规承诺)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md) | 简体中文
 
-## 为什么需要这个项目？
+---
 
-你是否遇到过这些场景：
+## 🛡️ 安全与 ToS 合规承诺
 
-- 💤 **深夜躺在床上**，突然想到一个需要修复的 bug，但不想起床打开电脑？
-- 🚇 **通勤路上**，想让 AI 助手帮你重构代码，但笔记本电脑不在身边？
-- 🏢 **远程服务器**上运行着多个 Claude Code 或 Codex 会话，想随时查看进度？
-- ⏰ **长时间任务**（测试、构建、重构）需要几小时，但你不想一直守在电脑前？
+2026 年以来，Google（Antigravity 服务条款第 6 条）、Anthropic（Claude Code 法律与合规政策）和 OpenAI 均收紧了**第三方软件/Agent 包装调用官方 CLI 或劫持 OAuth 消费个人订阅额度**的风控政策。
 
-**Telegram MCP Server 就是为了解决这些问题而生！**
+**Telegram MCP Server v2.0 从架构上坚持 100% 纯官方 MCP 原则：**
+- ✅ **零 OAuth 触碰**：从不读取、代理、转发或存储任何 AI 厂商的登录凭据。
+- ✅ **零第三方 CLI Wrapper / 零跨 Agent 编排**：绝不从后台擅自拉起 `agy` / `claude` / `codex` 子进程，也不允许一个 AI 调起另一个 AI。
+- ✅ **100% 原生 MCP 协议**：所有会话均由你本人在官方 Desktop App 或官方终端中正常启动，本工具仅作为标准 MCP Server 在你的手机 Telegram 与官方会话之间传递汇报、审批、提问与指令。
 
-通过 MCP（Model Context Protocol）协议，这个项目让你可以：
-- 📱 **随时随地**通过 Telegram 查看和控制 AI 编程助手
-- 🔄 **多会话管理**：在远程服务器上用 `screen` 多开会话，同时管理多个项目
-- 🌙 **真正的无人值守**：最长等待 7 天，智能轮询，不占用系统资源
-- 💬 **简单交互**：通过 Telegram 发送消息，给 AI 助手下一步指示
+> 💡 **想出门后随时开新任务？** 推荐的 100% 合规用法：出门前在 Antigravity App / Claude Code / Codex 官方客户端中多开 1–2 个空白待命会话并让它们进入远程控制模式，出门后在 Telegram 里用 `/sessions` 随时切换派活即可。
 
-**特别适合**：
-- 24/7 运转的远程服务器
-- 需要长时间执行的任务
-- 多项目并行开发
-- 随时随地的远程工作
+---
 
-## 特性
+## 为什么重构 v2.0？
 
-- 🌙 **真正的无人值守** - 最长等待 7 天，智能渐进式轮询
-- 📱 **远程控制** - 通过 Telegram 随时随地控制 AI 助手
-- 🔄 **双向通信** - 发送通知，接收回复，持续对话
-- 📁 **文件操作** - 查看、下载项目文件
-- 🎯 **多会话管理** - 同时管理多个项目
-- 🤖 **通用支持** - 同时支持 Claude Code 和 Codex
+| 维度 | v0.2.x 旧架构 | v2.0 新时代重构 |
+|---|---|---|
+| **协议与传输** | 旧版 `mcp 1.x` 仅 stdio | 原生 **MCP 2.x (`MCPServer`)**，同时支持 `stdio` 与 `streamable-http` |
+| **桌面 App 适配** | 仅终端 CLI，桌面端会话 ID 碰撞、cwd 错乱、60s 超时中断 | 自动识别 **Antigravity App/CLI、Claude Code App/CLI、Claude Desktop、Codex App/CLI**；支持 MCP `roots/list` + 显式注册工作区 + **15s 进度心跳保活 + 桌面端 50s 安全分段续等** |
+| **多进程与 Bot 容灾** | 裸 JSON + 不安全文件锁；进程 1 关闭后 Bot 彻底失联 | **SQLite WAL 原子事务存储** + 跨平台 OS 文件锁 **Leader 自动故障转移** + 可选 **独立常驻 Daemon** |
+| **响应延迟** | 30s → 120s 轮询，回复要等半分钟 | **0.5 秒级本地极速唤醒**（零 Telegram API 开销） |
+| **交互体验** | 汇报和等待分离，AI 常忘等待；回复路由靠正则脆弱猜测 | 新增 **原子 `telegram_ask`**（提问/决策/审批一键发送+等待）+ **非阻塞 `telegram_check_inbox`** + **精确 `message_id` 左滑回复路由** |
+| **安全性** | 无 Chat ID 鉴权、`/file` 存在路径穿越、Markdown 常 400 | 严格 **Chat/User 白名单鉴权** + `/file` `/ls` **工作区沙箱防穿越** + **HTML 安全转义 & 自动分片** |
+
+---
+
+## 核心能力一览
+
+- 📢 **结构化汇报 (`telegram_report`)**：任务完成、进度更新、报错诊断 + 1–6 个一键动态建议按钮，超长文本自动分片。
+- ❓ **原子询问与审批 (`telegram_ask`)**：单次工具调用完成“发送问题 / 方案决策 / 危险操作审批 + 等待用户点击或文字回复”，彻底告别 AI 问完不等待。
+- 📨 **极速指令传递 (`telegram_wait` & `telegram_check_inbox`)**：0.5 秒本地唤醒、执行中非阻塞查收用户纠偏或停止信号、支持直接发手机截图/文件给 AI 查看。
+- 🎛️ **交互式多会话看板 (`/sessions`)**：一屏总览本机所有 Antigravity / Claude Code / Codex 在线会话，支持一键切换锁定 (`/use`)、自定义简短别名 (`/rename`)、前缀/后缀简写路由、左滑任意历史消息精准回复、清空排队消息 (`/clear`)、自动离线检测与一键清理。
+- 🔋 **可选常驻中枢守护进程 (`daemon`)**：保持唯一稳定 Bot 进程在后台运行，桌面端/终端窗口随意开关均零中断；加 `--http` 还可同时提供共享 MCP Streamable HTTP 端点。
+
+---
 
 ## 快速开始
 
@@ -48,261 +56,156 @@
 # 推荐：使用 uv
 uv tool install telegram-mcp-server
 
-# 或使用 pip
-pip install telegram-mcp-server
+# 从本仓库本地安装
+uv tool install .
+# 或 pip
+pip install -e .
 ```
 
-### 2. 配置
-
-#### 方式 A：自动配置（推荐）
+### 2. 一键交互配置（自动检测 6 大客户端）
 
 ```bash
-telegram-mcp-server --setup
+telegram-mcp-server setup
 ```
 
-交互式向导会帮你：
-- 创建 Telegram Bot
-- 获取凭据
-- 自动配置 AI 助手
+交互式向导会自动完成：
+1. 检测本机已安装的 **Antigravity (Desktop App / IDE / `agy` CLI)**、**Claude Code (CLI / Desktop App)**、**Claude Desktop**、**Codex (Desktop App / `codex` CLI)**
+2. 验证 Telegram Bot Token 并自动检测你的 `CHAT_ID`
+3. 写入统一安全配置 `~/.telegram-mcp/config.json`（权限 `0600`，项目级配置无需暴露 Token）
+4. 自动安全合并各客户端的 MCP 配置文件并设置长超时
+5. 可选一键安装配套 Agent Skill (`telegram-remote-control/SKILL.md`)，让 AI 自动掌握最佳远程协作工作流！
 
-#### 方式 B：使用 `mcp add` 命令手动添加
+### 3. 各客户端配置路径参考
 
-如果你已经有 Telegram Bot Token 和 Chat ID，可以使用 `mcp add` 命令快速添加：
+| 客户端 | 全局配置文件 | 项目配置文件 |
+|---|---|---|
+| **Antigravity Desktop App / IDE / `agy` CLI** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
+| **Claude Code CLI / Desktop App** | `~/.claude.json` + `~/.claude/settings.json` | `.mcp.json` |
+| **Claude Desktop (Chat/Cowork App)** | macOS `~/Library/Application Support/Claude/claude_desktop_config.json`<br>Windows `%APPDATA%\Claude\claude_desktop_config.json`<br>Linux `~/.config/Claude/claude_desktop_config.json` | — |
+| **Codex Desktop App / `codex` CLI** | `~/.codex/config.toml` | `.codex/config.toml` |
 
-**Claude Code**:
-```bash
-claude mcp add \
-  --transport stdio \
-  telegram \
-  --env TELEGRAM_BOT_TOKEN=你的TOKEN \
-  --env TELEGRAM_CHAT_ID=你的CHAT_ID \
-  -- \
-  uvx telegram-mcp-server
-```
-
-**Codex**:
-```bash
-codex mcp add telegram \
-  --env TELEGRAM_BOT_TOKEN=你的TOKEN \
-  --env TELEGRAM_CHAT_ID=你的CHAT_ID \
-  -- \
-  npx -y telegram-mcp-server
-```
-
-**Gemini CLI**:
-```bash
-gemini mcp add telegram uvx telegram-mcp-server \
-  -e TELEGRAM_BOT_TOKEN=你的TOKEN \
-  -e TELEGRAM_CHAT_ID=你的CHAT_ID
-```
-
-> 💡 **提示**：将 `你的TOKEN` 和 `你的CHAT_ID` 替换为你的实际值
-
-### 3. 使用
+也可以用各官方 CLI 命令快速添加（先运行一次 `setup` 保存 `~/.telegram-mcp/config.json` 后无需在命令行暴露 Token）：
 
 ```bash
-# 推荐：使用免确认完整授权模式启动
-# 避免因权限确认导致 AI 助手与 Telegram 双向互动被意外打断
-# 注意：因安全机制无法在 root 身份下启动
+# Antigravity CLI & Desktop App
+agy mcp add telegram uvx telegram-mcp-server
 
-# Claude Code
-claude --permission-mode bypassPermissions
+# Claude Code CLI & Desktop App
+claude mcp add --transport stdio telegram -- uvx telegram-mcp-server
 
-# Codex
-codex --dangerously-bypass-approvals-and-sandbox
-
-# 在 AI 助手中
-> 进入无人值守模式。任务：分析项目结构
+# Codex CLI & Desktop App
+codex mcp add telegram -- uvx telegram-mcp-server
 ```
 
-在 Telegram 查看结果并继续对话！
-
-## 工作原理
-
-```
-AI 助手 (Claude Code/Codex)
-  ↓ MCP 协议
-MCP 服务器 (telegram-mcp-server)
-  ├─ 8 个工具（通知、等待、文件等）
-  └─ Telegram Bot（后台运行）
-      ↓ Telegram API
-你的 Telegram 客户端
-```
-
-## 核心功能
-
-### MCP 工具（8 个）
-
-- `telegram_notify` - 发送结构化通知（推荐使用）
-- `telegram_wait_reply` - 等待用户回复（阻塞式轮询）
-- `telegram_unattended_mode` - 无人值守模式（智能循环）
-- `telegram_send_code` - 发送代码（带语法高亮）
-- `telegram_send_image` - 发送图片
-- `telegram_send_file` - 发送文件
-- `telegram_send` - 发送自由格式消息
-- `telegram_get_context_info` - 获取会话上下文信息
-
-### Telegram 命令（6 个）
-
-- `/sessions` - 列出所有会话
-- `/status <id>` - 查看会话状态
-- `/to <id> <msg>` - 发送消息到会话
-- `/file <id> <path>` - 查看文件
-- `/delete <id>` - 删除会话
-- `/help` - 显示帮助
-
-### 智能轮询
-
-渐进式轮询策略，最长等待 7 天：
-
-| 等待时长 | 检查频率 | 响应延迟 |
-|---------|---------|---------|
-| 0-30 分钟 | 每 30 秒 | 最多 30 秒 |
-| 30-60 分钟 | 每 60 秒 | 最多 60 秒 |
-| 1 小时以上 | 每 120 秒 | 最多 120 秒 |
-
-## 使用场景
-
-### 场景 1: 过夜任务
+### 4. 可选：启动独立常驻 Bot 守护进程
 
 ```bash
-# 晚上 10 点
-> 进入无人值守模式。任务：运行完整测试套件，修复所有错误
+telegram-mcp-server daemon start
 
-# 早上 8 点在 Telegram 查看结果
+# 查看状态 / 日志 / 停止
+telegram-mcp-server daemon status
+telegram-mcp-server daemon logs
+telegram-mcp-server daemon stop
+
+# 也可同时开启共享 MCP Streamable HTTP 服务 (http://127.0.0.1:8765/mcp)
+telegram-mcp-server daemon start --http --port 8765
 ```
 
-### 场景 2: 远程工作
+> 不启动 `daemon` 也能完全正常工作：首个启动的 MCP 客户端会自动选举为 Bot Leader，该窗口关闭后其余在线窗口会在 2.5 秒内自动接管。
+
+### 5. 环境体检
 
 ```bash
-# 在办公室启动任务
-> 进入无人值守模式。任务：重构数据库访问层
-
-# 在路上通过 Telegram 查看进度和控制
+telegram-mcp-server doctor
 ```
-
-### 场景 3: 多项目管理（远程服务器 + screen）
-
-```bash
-# SSH 到远程服务器
-ssh user@server
-
-# 创建多个 screen 会话
-screen -S project-a
-cd /path/to/project-a
-TELEGRAM_SESSION="proj-a" claude --permission-mode bypassPermissions
-# Ctrl+A D 分离会话
-
-screen -S project-b
-cd /path/to/project-b
-TELEGRAM_SESSION="proj-b" codex --dangerously-bypass-approvals-and-sandbox
-# Ctrl+A D 分离会话
-
-# 在 Telegram 同时管理两个项目
-# 即使关闭 SSH 连接，会话依然运行
-```
-
-### 场景 4: 深夜躺在床上
-
-```bash
-# 白天在服务器上启动会话
-screen -S night-task
-TELEGRAM_SESSION="night-fix" claude --permission-mode bypassPermissions
-
-# 晚上躺在床上，通过 Telegram 发送指令
-/to night-fix 修复 auth.py 的空指针异常
-
-# 第二天早上查看结果
-/status night-fix
-```
-
-## 配置
-
-### Claude Code
-
-支持三种配置范围：
-
-**MCP 服务器配置**：
-- **User scope**: `~/.claude.json` - 全局配置
-- **Project scope**: `.mcp.json` - 团队共享
-- **Local scope**: `.claude.json` - 项目特定
-
-**环境变量配置**（自动设置）：
-- `~/.claude/settings.json` - 包含 `MCP_TOOL_TIMEOUT=604800000`（7天超时）
-
-### Codex
-
-全局配置：`~/.codex/config.toml`
-
-自动包含 `tool_timeout_sec = 604800`（7 天超时）
-
-## 环境变量
-
-```bash
-# 自定义会话名
-TELEGRAM_SESSION="my-task" claude
-
-# 自定义最长等待时间
-TELEGRAM_MAX_WAIT=86400 claude  # 24 小时
-
-# 自定义轮询间隔
-TELEGRAM_POLL_INTERVAL="10,30,60" claude
-```
-
-## 故障排查
-
-### 问题：Telegram Bot 无响应
-
-```bash
-# 查看日志
-tail -f /tmp/telegram-mcp-server.log
-
-# 快速修复
-cd telegram-mcp-server
-./quick_fix.sh
-```
-
-### 问题：Codex 60 秒超时
-
-```bash
-# 自动修复
-./fix_codex_timeout.sh
-```
-
-### 问题：会话未注册
-
-```bash
-# 重新配置
-telegram-mcp-server --setup
-```
-
-## 文档
-
-- [配置指南](docs/CONFIGURATION_GUIDE.md) - 详细配置说明
-- [轮询机制](docs/POLLING_MECHANISM.md) - 智能轮询原理
-- [故障排查](docs/TROUBLESHOOTING.md) - 常见问题解决
-- [MCP 工作原理](docs/HOW_MCP_WORKS.md) - 技术架构
-
-## 系统要求
-
-- Python 3.10+
-- Claude Code 或 Codex
-- Telegram 账号
-
-## 贡献
-
-欢迎贡献！请查看 [CONTRIBUTING.md](docs/CONTRIBUTING.md)
-
-## 许可证
-
-MIT License - 详见 [LICENSE](LICENSE)
-
-## 支持
-
-- 🐛 [报告问题](https://github.com/batianVolyc/telegram-mcp-server/issues)
-- 💬 [讨论](https://github.com/batianVolyc/telegram-mcp-server/discussions)
-- ⭐ 如果觉得有用，请给个 Star！
 
 ---
 
-**让 AI 编程助手为你工作，而不是你守着它工作** 🚀
+## MCP 工具列表（8 个纯 MCP 核心工具 + 1 个 Prompt + 1 个 Resource）
+
+| 工具名 | 作用 |
+|---|---|
+| `telegram_register_session` | 注册/更新会话名、别名与真实 `project_path`（推荐在 Desktop App 中首步调用） |
+| `telegram_report` | 发送结构化汇报（`completed` / `progress` / `error` / `info`），支持 1–6 个一键操作按钮 |
+| `telegram_ask` | ⭐ **原子提问/决策/审批**：发送选项按钮并等待回复，内置 15s MCP 进度心跳保活 |
+| `telegram_wait` | 统一等待指令/回复（`unattended` / `reply`），0.5s 极速唤醒 + 桌面端安全分段续等 |
+| `telegram_check_inbox` | ⭐ **非阻塞查收件箱**：长任务中途随时检查用户是否发来纠偏或停止指令 |
+| `telegram_send_code` | 发送带语法高亮的代码片段或 diff（超长自动转为文件附件） |
+| `telegram_send_file` | 发送项目图片（照片预览）或任意文件（文档附件） |
+| `telegram_session_info` | 上报当前会话上下文、Token 占用、运行时长与只读在线会话概览 |
+
+- **MCP Prompt**：`remote_control`（一键启动远程控制闭环指令模板）
+- **MCP Resource**：`telegram://sessions`（只读实时会话状态 JSON）
+
+> 如需兼容 v0.2.x 旧工具名（`telegram_notify_with_actions`、`telegram_unattended_mode`），可设置环境变量 `TELEGRAM_LEGACY_TOOLS=1`。
+
+---
+
+## Telegram 手机端命令大全
+
+### 🎛️ 多会话切换与管理
+- `/sessions`（简写 `/s`）— 打开交互式多会话控制台（一键切换、看详情、清理离线）
+- `/use <id|别名|off>`（别名 `/switch`、`/keep`）— 锁定/取消锁定当前对话会话
+- `/to <id|别名> [消息]` — 向指定会话发消息并锁定（支持别名、前缀/后缀简写，如 `/to 7f2c 继续`）
+- `/status [id]` — 查看会话客户端类型、目录、PID、队列数、最近汇报
+- `/rename [id] <别名>` — 给会话起简短好记的别名（如 `api`、`web`）
+- `/stop [id]` — 向会话投递停止当前任务信号
+- `/clear [id]` — 清空该会话未读排队消息
+- `/close <id>` — 发送退出信号并移除会话
+
+### 📁 工作区文件与帮助
+- `/ls [id] [子目录]` — 浏览当前会话项目目录（沙箱防越界）
+- `/file [id] <路径> [download]` — 代码高亮查看或直接下载项目文件
+- `/launch` — 查看官方客户端安全接入指引
+- `/help` — 查看命令速查
+
+### 💡 手机端高频技巧
+- **左滑回复任意一条汇报或提问消息** → 精准投递到对应会话与对应问题！
+- **直接发文字、截图或文件** → 自动路由到已锁定会话或唯一等待会话；多会话时弹出选择按钮。
+
+---
+
+## 环境变量与高级配置
+
+所有配置均可在 `~/.telegram-mcp/config.json` 中设置，并可被同名环境变量覆盖：
+
+| 环境变量 | 说明 | 默认值 |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot Token | 读取 `config.json` |
+| `TELEGRAM_CHAT_ID` | 主接收 Chat ID | 读取 `config.json` |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | 允许控制的白名单 Chat/User ID（逗号分隔） | 同 `TELEGRAM_CHAT_ID` |
+| `TELEGRAM_SESSION` | 强制指定当前进程会话 ID | 自动生成 `<client>-<proj>-<rand>` |
+| `TELEGRAM_CLIENT` | 显式声明客户端类型（如 `antigravity-app`、`claude-desktop`） | 自动识别 |
+| `TELEGRAM_WAIT_TIMEOUT` | 覆盖单次 `wait/ask` 分段等待秒数 | CLI `3600` / Desktop App `50` |
+| `TELEGRAM_MCP_HOME` | 状态数据库、日志与配置目录 | `~/.telegram-mcp` |
+| `TELEGRAM_LEGACY_TOOLS` | 设为 `1` 额外暴露 v0.2 旧工具别名 | `0` |
+
+---
+
+## 架构概览
+
+```text
+Phone (Telegram)
+  ↕ Telegram Bot API (HTML-safe + chunking + inline keyboards)
+Telegram Bot Hub (Single Elected Leader via atomic OS flock + failover / optional Daemon)
+  ├── Shared SQLite WAL StateStore (~/.telegram-mcp/state.db)
+  │     • sessions / messages / actions / message_routes / user_state
+  └── Official MCP 2.x Clients (stdio or streamable-http — user-launched, 100% ToS-safe)
+        • Antigravity Desktop App & agy CLI
+        • Claude Code Desktop App & claude CLI & Claude Desktop
+        • Codex Desktop App & codex CLI
+```
+
+---
+
+## 开发与测试
+
+```bash
+uv venv .venv
+uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/pytest -v
+```
+
+## 许可证
+
+MIT License — 详见 [LICENSE](LICENSE)。

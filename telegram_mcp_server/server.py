@@ -1,1265 +1,1050 @@
-"""MCP Server implementation"""
-import os
-import time
-import logging
-import asyncio
-from typing import Optional
-from mcp.server import Server
-from mcp.types import Tool, TextContent
+"""Next-Gen MCP 2.x Server for Telegram Remote Control (100% Pure Official MCP).
 
-from .session import registry
-from .message_queue import message_queue
-from . import config
+Designed for Antigravity Desktop App / `agy` CLI, Claude Code Desktop App / `claude` CLI,
+Claude Desktop, and Codex Desktop App / `codex` CLI over both `stdio` and `streamable-http`.
+Strictly connects the human user on Telegram to sessions the user launches in official clients —
+no third-party CLI wrapping, no OAuth proxying, no cross-agent orchestration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import platform
+import secrets
+import time
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import unquote, urlparse
+
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
+
+from .config import Settings, load_settings
+from .storage import (
+    InboxMessage,
+    SessionRecord,
+    StateStore,
+    generate_session_id,
+    sanitize_slug,
+)
+from .telegram_api import (
+    TelegramClient,
+    client_badge,
+    escape_html,
+    format_question_html,
+    format_report_html,
+    format_session_header,
+)
 
 logger = logging.getLogger(__name__)
 
-# Global telegram bot instance (set by main)
-telegram_bot = None
+EXIT_KEYWORDS = {"exit", "quit", "退出", "结束", "stop remote", "退出无人值守"}
+
+SERVER_INSTRUCTIONS = """
+Telegram MCP Server bridges this AI coding session with the user's Telegram mobile app
+for structured reporting, interactive questions/approvals, and human-to-agent instruction delivery.
+
+Core workflow for Remote Control / Unattended Mode:
+1. If you are in a Desktop App (or your working directory is `/` or `$HOME`), call `telegram_register_session` with the real `project_path` first.
+2. While executing long tasks, periodically call `telegram_check_inbox` to catch urgent user course-corrections or stop requests without blocking.
+3. When you need a decision, clarification, or approval before risky operations, call `telegram_ask` (atomic send + wait with clickable options).
+4. After completing a milestone or task, call `telegram_report` with a concise structured `summary` and 2-4 helpful next-step `actions` buttons.
+5. In Remote Control / Unattended Mode, immediately follow `telegram_report` with `telegram_wait(mode="unattended")` to receive the next instruction.
+6. If `telegram_wait` or `telegram_ask` returns `[WAIT_CHUNK_TIMEOUT]`, DO NOT re-send the previous report/question — simply call `telegram_wait` again to continue waiting cleanly across Desktop App timeout boundaries.
+7. Exit the remote loop cleanly when `telegram_wait` returns `[EXIT_REMOTE_MODE]`.
+""".strip()
 
 
-def get_session_id() -> str:
-    """
-    Get session ID for current Claude Code instance
-    Priority: TELEGRAM_SESSION env var > current directory name
-    """
-    if config.TELEGRAM_SESSION_ID:
-        return config.TELEGRAM_SESSION_ID
+class ActionButton(BaseModel):
+    """Clickable suggestion button attached to a Telegram report."""
 
-    # Use current working directory name as session ID
-    cwd = os.getcwd()
-    session_id = os.path.basename(cwd)
-
-    return session_id
+    text: str = Field(..., description="Short button label shown in Telegram")
+    action: str = Field(..., description="Concrete instruction delivered if clicked")
+    emoji: str = Field(default="", description="Optional leading emoji")
 
 
-def get_project_path() -> str:
-    """Get absolute path of current project"""
-    return os.getcwd()
+class QuestionOption(BaseModel):
+    """Clickable choice button attached to a `telegram_ask` prompt."""
+
+    text: str = Field(..., description="Short option label shown on button")
+    value: str = Field(..., description="Answer value returned when user clicks this button")
+    emoji: str = Field(default="", description="Optional leading emoji")
 
 
-async def ensure_session_registered(session_id: str) -> None:
-    """
-    Ensure session is registered
-    Lazy registration: only register when first tool is called
-    """
-    if not registry.exists(session_id):
-        project_path = get_project_path()
-        chat_id = config.TELEGRAM_CHAT_ID
+def _detect_parent_process_name() -> str:
+    ppid = os.getppid()
+    try:
+        comm_path = Path(f"/proc/{ppid}/comm")
+        if comm_path.exists():
+            return comm_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
+    except Exception:
+        pass
+    return ""
 
-        session = registry.register(session_id, project_path, chat_id)
-        logger.info(f"Registered session: {session_id} at {project_path}")
 
-        # Send notification to Telegram
-        if telegram_bot:
+def detect_client_type(settings: Settings, client_name_from_mcp: str = "") -> str:
+    """Identify the connecting AI surface (Antigravity / Claude Code / Codex, App vs CLI)."""
+    if settings.client_hint:
+        return settings.client_hint.lower()
+
+    raw = (client_name_from_mcp or "").lower()
+    parent = _detect_parent_process_name()
+    combined = f"{raw} {parent}"
+
+    if "antigravity" in combined or "agy" in combined or os.getenv("ANTIGRAVITY_SESSION"):
+        if any(k in combined for k in ("app", "desktop", "electron", "ide")):
+            return "antigravity-app"
+        return "antigravity-cli"
+
+    if "codex" in combined or os.getenv("CODEX_SANDBOX") or os.getenv("CODEX_THREAD_ID"):
+        if any(k in combined for k in ("app", "desktop", "chatgpt")):
+            return "codex-app"
+        return "codex-cli"
+
+    if "claude" in combined or os.getenv("CLAUDECODE") or os.getenv("CLAUDE_CODE_ENTRYPOINT"):
+        if "desktop" in combined or "claude-ai" in raw:
+            return "claude-desktop"
+        if "app" in combined:
+            return "claude-code-app"
+        return "claude-code"
+
+    if raw:
+        return sanitize_slug(raw, fallback="mcp-client", max_len=20)
+    return "mcp-client"
+
+
+def _client_prefix(client_type: str) -> str:
+    mapping = {
+        "antigravity-app": "agy-app",
+        "antigravity-ide": "agy-ide",
+        "antigravity-cli": "agy",
+        "claude-desktop": "claude-app",
+        "claude-code-app": "claude-app",
+        "claude-code": "claude",
+        "codex-app": "codex-app",
+        "codex-cli": "codex",
+    }
+    return mapping.get(client_type, sanitize_slug(client_type, fallback="mcp", max_len=10))
+
+
+def _uri_to_local_path(uri: str) -> str | None:
+    try:
+        parsed = urlparse(uri)
+        if parsed.scheme != "file":
+            return None
+        path_str = unquote(parsed.path)
+        if (
+            os.name == "nt"
+            and path_str.startswith("/")
+            and len(path_str) > 2
+            and path_str[2] == ":"
+        ):
+            path_str = path_str[1:]
+        p = Path(path_str).expanduser().resolve()
+        if p.exists() and p.is_dir():
+            return str(p)
+    except Exception:
+        return None
+    return None
+
+
+def _default_cwd() -> str:
+    try:
+        return str(Path.cwd().resolve())
+    except Exception:
+        return ""
+
+
+def _local_poll_interval(elapsed: float, min_sec: float, max_sec: float) -> float:
+    """Fast local SQLite poll interval (zero Telegram API cost)."""
+    if elapsed < 30:
+        return min_sec
+    if elapsed < 180:
+        return min(max_sec, max(min_sec, 1.0))
+    if elapsed < 600:
+        return min(max_sec, max(min_sec, 2.0))
+    return max_sec
+
+
+class ServerRuntime:
+    """Tracks per-connection MCP sessions, heartbeats, and Telegram API calls."""
+
+    def __init__(self, settings: Settings, store: StateStore, api: TelegramClient):
+        self.settings = settings
+        self.store = store
+        self.api = api
+        self._conn_sessions: dict[str, str] = {}
+        self._heartbeat_task: asyncio.Task[None] | None = None
+
+    @staticmethod
+    def _conn_key(ctx: Context | None) -> str:
+        if ctx is not None:
             try:
-                message = (
-                    f"✅ 新会话已启动\n"
-                    f"🆔 `{session_id}`\n"
-                    f"📁 `{project_path}`\n"
-                    f"使用 /to {session_id} <消息> 与之交互"
-                )
+                return f"sess-{id(ctx.session)}"
+            except Exception:
+                pass
+        return "default"
 
-                await send_telegram_message(chat_id, message)
-            except Exception as e:
-                logger.error(f"Failed to send registration notification: {e}")
-
-
-def escape_markdown(text: str) -> str:
-    """Escape special characters for Telegram Markdown"""
-    # Characters that need escaping in Telegram Markdown
-    special_chars = ['_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!']
-    for char in special_chars:
-        text = text.replace(char, f'\\{char}')
-    return text
-
-
-async def send_telegram_message(chat_id: str, message: str, parse_mode: str = "Markdown") -> None:
-    """Send message to Telegram (async) using HTTP API"""
-    import httpx
-
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage"
-
-    payload = {
-        "chat_id": chat_id,
-        "text": message
-    }
-
-    # Only add parse_mode if it's not None
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=payload, timeout=10.0)
-            response.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == 400 and parse_mode:
-            # Markdown parsing failed, retry without parse_mode
-            logger.warning(f"Markdown parsing failed (400 Bad Request), retrying as plain text")
-            payload.pop("parse_mode", None)
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, json=payload, timeout=10.0)
-                response.raise_for_status()
-        else:
-            logger.error(f"Failed to send Telegram message: {e}")
-            raise
-    except Exception as e:
-        logger.error(f"Failed to send Telegram message: {e}")
-        raise
-
-
-def get_poll_interval(elapsed_seconds: float) -> int:
-    """
-    Get polling interval based on elapsed time
-    Progressive slowdown: 30s -> 60s -> 120s
-    """
-    if elapsed_seconds < config.POLL_THRESHOLDS[0]:  # < 10 minutes
-        return config.POLL_INTERVALS[0]  # 30 seconds
-    elif elapsed_seconds < config.POLL_THRESHOLDS[1]:  # < 1 hour
-        return config.POLL_INTERVALS[1]  # 60 seconds
-    else:
-        return config.POLL_INTERVALS[2]  # 120 seconds
-
-
-# Create MCP server
-server = Server("telegram")
-
-
-@server.list_tools()
-async def list_tools() -> list[Tool]:
-    """List available tools"""
-    return [
-        Tool(
-            name="telegram_notify",
-            description="""
-            ⚠️ 这是 Telegram MCP Server 的通知工具
-            用于向用户的 Telegram Bot 发送任务进度通知
-            
-            ❌ 这不是通用的 Telegram 消息发送工具
-            ❌ 不能发送消息到任意 Telegram 用户或群组
-            ✅ 只能发送通知到配置的 Telegram Bot（用户会在 Telegram 中收到）
-            
-            💡 推荐使用 telegram_notify_with_actions 代替此工具
-            telegram_notify_with_actions 提供动态按钮，用户体验更好
-
-            此工具适用于：
-            - 简单的状态更新（不需要用户交互）
-            - 快速通知（无需提供下一步建议）
-            - 向后兼容旧代码
-
-            参数：
-            - event: 事件类型（completed/error/question/progress）
-            - summary: 简短总结（必填，200字以内）
-            - details: 详细信息（可选）
-
-            示例：
-            telegram_notify(
-                event="completed",
-                summary="修复了 auth.py:45 的空指针异常，所有测试通过"
+    async def _inspect_mcp_context(self, ctx: Context | None) -> tuple[str, str]:
+        """Extract client name and first root workspace path from MCP session."""
+        client_name = ""
+        root_path = ""
+        if ctx is None:
+            return client_name, root_path
+        try:
+            mcp_sess = ctx.session
+            params = getattr(mcp_sess, "client_params", None)
+            client_info = getattr(params, "client_info", None) or getattr(
+                params, "clientInfo", None
             )
-
-            💡 更好的选择：使用 telegram_notify_with_actions 提供智能建议按钮
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "event": {
-                        "type": "string",
-                        "enum": ["completed", "error", "question", "progress"],
-                        "description": "事件类型"
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "简短总结（必填，200字以内）",
-                        "maxLength": 200
-                    },
-                    "details": {
-                        "type": "string",
-                        "description": "详细信息（可选）"
-                    }
-                },
-                "required": ["event", "summary"]
-            }
-        ),
-        Tool(
-            name="telegram_notify_with_actions",
-            description="""
-            ⭐ 推荐：发送带有动态操作按钮的智能通知到 Telegram
-            
-            ⚠️ 这是 Telegram MCP Server 的通知工具（增强版）
-            用于向用户的 Telegram Bot 发送任务进度通知，并提供智能操作建议
-            
-            ❌ 这不是通用的 Telegram 消息发送工具
-            ❌ 不能发送消息到任意 Telegram 用户或群组
-            ✅ 只能发送通知到配置的 Telegram Bot（用户会在 Telegram 中收到）
-            
-            这是 telegram_notify 的增强版本，可以根据当前情况为用户提供智能的下一步操作建议。
-            
-            优势：
-            - ✅ 提供 2-4 个智能操作按钮，用户一键执行
-            - ✅ 按钮是建议，不强制，用户可以忽略
-            - ✅ 自动添加提示："💡 这些是建议的下一步，你也可以直接发送其他指令"
-            - ✅ 即使不提供按钮（actions=[]），也可以正常使用
-            
-            参数：
-            - event: 事件类型（completed/error/question/progress）
-            - summary: 简短总结（必填，200字以内）
-            - details: 详细信息（可选，建议填写）
-            - actions: 操作按钮列表（可选，最多 4 个）
-            
-            actions 格式：
-            [
-                {
-                    "text": "按钮显示文字",
-                    "action": "用户点击后发送的指令",
-                    "emoji": "可选的 emoji"
-                }
-            ]
-            
-            使用场景：
-            
-            1. 任务完成 - 提供下一步建议：
-            telegram_notify_with_actions(
-                event="completed",
-                summary="✅ 完成用户认证模块\\n- 实现登录/注册\\n- JWT验证\\n- 15个测试通过",
-                details="修改文件：auth.py, user.py\\n测试覆盖率：95%",
-                actions=[
-                    {"text": "实现权限管理", "action": "继续实现权限管理模块，包括角色和权限分配", "emoji": "💡"},
-                    {"text": "优化性能", "action": "优化数据库查询性能，添加缓存层", "emoji": "⚡"}
-                ]
-            )
-            
-            2. 遇到错误 - 提供解决方案：
-            telegram_notify_with_actions(
-                event="error",
-                summary="❌ 导入错误\\nModuleNotFoundError: No module named 'jwt'",
-                details="缺少 PyJWT 依赖包",
-                actions=[
-                    {"text": "自动修复", "action": "运行 pip install PyJWT 并重试", "emoji": "🔧"},
-                    {"text": "添加到依赖", "action": "将 PyJWT 添加到 requirements.txt", "emoji": "📝"},
-                    {"text": "显示错误代码", "action": "显示出错位置的代码", "emoji": "🔍"}
-                ]
-            )
-            
-            3. 需要决策 - 提供选项：
-            telegram_notify_with_actions(
-                event="question",
-                summary="❓ 数据库选择\\n需要选择数据库方案",
-                details="方案A：PostgreSQL - 功能强大\\n方案B：SQLite - 简单轻量",
-                actions=[
-                    {"text": "PostgreSQL（推荐）", "action": "使用 PostgreSQL，我会配置 docker-compose", "emoji": "1️⃣"},
-                    {"text": "SQLite", "action": "使用 SQLite，适合小型项目", "emoji": "2️⃣"}
-                ]
-            )
-            
-            按钮设计原则：
-            - 明确具体："💡 优化这 3 处性能瓶颈" 而不是 "优化"
-            - 标记推荐：用 💡 标记推荐选项，但不强迫用户选择
-            - 数量适中：最多 4 个按钮，避免选择困难
-            - 可选性：用户可以忽略按钮，直接发送其他指令
-            
-            注意：
-            - 按钮是建议，不是强制选择
-            - 如果没有明确的下一步，可以不提供按钮（actions=[]）
-            - 消息末尾会自动添加提示："💡 这些是建议的下一步，你也可以直接发送其他指令"
-            - 简单确认或自动进行的过程不需要按钮
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "event": {
-                        "type": "string",
-                        "enum": ["completed", "error", "question", "progress"],
-                        "description": "事件类型"
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "简短总结（必填，200字以内）",
-                        "maxLength": 200
-                    },
-                    "details": {
-                        "type": "string",
-                        "description": "详细信息（可选，建议填写）"
-                    },
-                    "actions": {
-                        "type": "array",
-                        "description": "操作按钮列表（可选，最多 4 个）",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": {
-                                    "type": "string",
-                                    "description": "按钮显示文字"
-                                },
-                                "action": {
-                                    "type": "string",
-                                    "description": "用户点击后发送的指令"
-                                },
-                                "emoji": {
-                                    "type": "string",
-                                    "description": "可选的 emoji"
-                                }
-                            },
-                            "required": ["text", "action"]
-                        },
-                        "maxItems": 4
-                    }
-                },
-                "required": ["event", "summary"]
-            }
-        ),
-        Tool(
-            name="telegram_wait_reply",
-            description="""
-            等待用户回复（阻塞式轮询）
-
-            参数：
-            - max_wait: 最长等待时间（秒），默认604800（7天/1周）
-
-            行为：
-            - 前10分钟：每30秒检查一次
-            - 10分钟-1小时：每60秒检查一次
-            - 1小时以上：每120秒检查一次
-            - 用户可以按 Ctrl+C 中断等待
-            - 超时返回 timeout: true
-
-            返回：
-            - reply: 用户回复内容
-            - timeout: 是否超时
-            - interrupted: 是否被用户中断
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "max_wait": {
-                        "type": "integer",
-                        "description": "最长等待时间（秒），默认604800（7天）",
-                        "default": 604800
-                    }
-                }
-            }
-        ),
-        Tool(
-            name="telegram_send",
-            description="""
-            发送自由格式消息到 Telegram（不推荐，请优先使用 telegram_notify）
-
-            自动处理：
-            - 超过300字自动截断
-            - 会提示使用 telegram_notify 发送结构化消息
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "message": {
-                        "type": "string",
-                        "description": "消息内容"
-                    }
-                },
-                "required": ["message"]
-            }
-        ),
-        Tool(
-            name="telegram_send_code",
-            description="""
-            发送代码段到 Telegram（带语法高亮）
-
-            ⚠️ 使用场景（仅在必要时使用）：
-            - 遇到关键错误需要展示问题代码
-            - 修复了重要 bug，需要展示修复方案
-            - 用户明确要求查看某段代码
-            - 需要用户 review 关键代码片段
-
-            ❌ 不要使用的场景：
-            - 一般性任务完成（使用 telegram_notify）
-            - 创建了新文件（使用 telegram_send_file）
-            - 例行操作（使用 telegram_notify 总结即可）
-
-            参数：
-            - code: 代码内容（建议不超过50行）
-            - language: 编程语言（python/javascript/go/rust/bash/json/yaml等）
-            - caption: 可选说明文字（建议填写，解释发送这段代码的原因）
-
-            示例：
-            telegram_send_code(
-                code="def hello():\\n    print('Hello')",
-                language="python",
-                caption="修复了空指针异常的关键函数"
-            )
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "description": "代码内容"
-                    },
-                    "language": {
-                        "type": "string",
-                        "description": "编程语言（python/javascript/go/rust/bash/json/yaml等）",
-                        "default": ""
-                    },
-                    "caption": {
-                        "type": "string",
-                        "description": "可选说明文字"
-                    }
-                },
-                "required": ["code"]
-            }
-        ),
-        Tool(
-            name="telegram_send_image",
-            description="""
-            发送图片到 Telegram
-
-            ⚠️ 使用场景：
-            - 生成了图表、可视化结果
-            - 创建了截图、示意图
-            - 需要用户查看图片内容
-            - 图片格式：PNG, JPG, GIF, WebP 等
-
-            参数：
-            - image_path: 图片文件路径（相对于项目目录或绝对路径）
-            - caption: 可选说明文字
-
-            示例：
-            telegram_send_image(
-                image_path="output/chart.png",
-                caption="性能测试结果图表"
-            )
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "image_path": {
-                        "type": "string",
-                        "description": "图片文件路径"
-                    },
-                    "caption": {
-                        "type": "string",
-                        "description": "可选说明文字"
-                    }
-                },
-                "required": ["image_path"]
-            }
-        ),
-        Tool(
-            name="telegram_send_file",
-            description="""
-            发送文件到 Telegram
-
-            ⚠️ 使用场景（仅在必要时使用）：
-            - 用户明确要求查看某个文件："查看 config.json"、"发送 main.py 给我"
-            - 创建了重要的输出文件需要用户确认（如配置文件、报告等）
-            - 生成了图表、图片等需要展示的文件
-            - 需要用户下载某个文件进行后续操作
-
-            ❌ 不要使用的场景：
-            - 创建普通代码文件（用 telegram_notify 总结即可）
-            - 修改了文件但不需要用户查看内容
-            - 例行的文件操作
-
-            优先级：
-            1. 优先使用 telegram_notify 总结文件变更
-            2. 如果用户明确要求，或确实需要查看，才发送文件
-            3. 对于代码文件，如果只需要展示关键片段，优先使用 telegram_send_code
-
-            参数：
-            - file_path: 文件路径（相对于项目目录或绝对路径）
-            - caption: 可选说明文字
-
-            支持：
-            - 文本文件、代码文件
-            - 图片、PDF、文档等任意文件类型
-            - 自动处理大文件
-
-            示例：
-            telegram_send_file(
-                file_path="src/main.py",
-                caption="修复后的主文件（用户要求查看）"
-            )
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "文件路径"
-                    },
-                    "caption": {
-                        "type": "string",
-                        "description": "可选说明文字"
-                    }
-                },
-                "required": ["file_path"]
-            }
-        ),
-        Tool(
-            name="telegram_get_context_info",
-            description="""
-            获取并发送当前会话的上下文信息到 Telegram
-
-            ⚠️ 重要：调用此工具时，你应该：
-            1. 检查系统提供的 token 使用量信息（<budget:token_budget> 标签）
-            2. 将 token 使用情况包含在发送的信息中
-            3. 发送完整的上下文信息（会话信息 + token 使用情况）
-
-            返回信息应包括：
-            - 会话 ID 和项目路径
-            - Token 使用量（已使用 / 总量 / 剩余 / 使用率）
-            - 会话运行时间
-            - 系统信息
-            - Telegram 配置
-
-            示例输出格式：
-            📊 会话上下文信息
-            🆔 会话: testtg
-            📁 项目: /path/to/project
-
-            💾 Token 使用:
-            - 已使用: 41,853 tokens
-            - 总容量: 1,000,000 tokens
-            - 剩余: 958,147 tokens
-            - 使用率: 4.2%
-
-            ⏱️ 运行时间: 15 分钟
-            🖥️ 系统: Darwin 24.6.0
-            🐍 Python: 3.14.0
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "token_used": {
-                        "type": "integer",
-                        "description": "已使用的 token 数量（从系统预算信息中获取）"
-                    },
-                    "token_total": {
-                        "type": "integer",
-                        "description": "总 token 容量（从系统预算信息中获取）",
-                        "default": 1000000
-                    }
-                }
-            }
-        ),
-        Tool(
-            name="telegram_unattended_mode",
-            description="""
-            ⚠️ 这是 Telegram MCP Server 的无人值守模式工具
-            用于等待用户通过 Telegram Bot 发送的下一步指令
-            
-            ❌ 这不是通用的 Telegram 操作工具
-            ❌ 不用于发送 Telegram 消息（使用 telegram_notify 系列工具）
-            ❌ 不用于管理 Telegram 群组或频道
-            
-            ✅ 正确用途：远程任务循环 - 等待用户通过 Telegram 发送指令
-
-            工作流程：
-            1. 执行当前任务
-            2. 使用 telegram_notify_with_actions 发送结果（带智能按钮）
-            3. 调用 telegram_unattended_mode 等待用户通过 Telegram 发送的下一步指令
-            4. 收到指令后执行，重复循环
-            
-            示例场景：
-            用户说："进入无人值守模式，任务：分析项目结构"
-            
-            你应该：
-            1. 分析项目结构
-            2. 调用 telegram_notify_with_actions 发送分析结果
-            3. 调用 telegram_unattended_mode 等待下一步指令
-            4. 用户在 Telegram 中发送"优化性能"
-            5. 你收到指令，执行优化
-            6. 重复步骤 2-5
-
-            ⚠️ 重要：
-            - 完成任务后必须调用通知工具发送结果
-            - telegram_unattended_mode 本身不发送消息，只等待
-            - 这样用户每次只收到任务结果，不会有重复的等待提示
-
-            📋 推荐使用 telegram_notify_with_actions 发送结果：
-            
-            ⭐ 最佳实践（带智能按钮）：
-            telegram_notify_with_actions(
-                event="completed",
-                summary="✅ 完成代码审查\\n- 发现 3 个可优化点\\n- 代码质量：B+",
-                actions=[
-                    {"text": "💡 优化这 3 处", "action": "自动优化发现的问题"},
-                    {"text": "📊 查看详情", "action": "显示详细的优化建议"}
-                ]
-            )
-            
-            ✅ 简单通知（无按钮）：
-            telegram_notify_with_actions(
-                event="completed",
-                summary="修复了 auth.py 的空指针异常，测试通过",
-                actions=[]  # 不提供按钮
-            )
-            
-            或使用基础版本：
-            telegram_notify(
-                event="completed",
-                summary="创建了 3 个文件：main.py, utils.py, test.py"
-            )
-
-            ⚠️ 仅在必要时发送代码/文件：
-            - 遇到无法自动修复的错误 → telegram_send_code 展示错误代码
-            - 用户明确要求 → telegram_send_file 发送文件
-            - 修复关键 bug → telegram_send_code 展示修复对比
-
-            🎯 智能判断示例：
-            - 任务完成 → telegram_notify_with_actions（带下一步建议按钮）
-            - 遇到错误 → telegram_notify_with_actions（带修复方案按钮）
-            - 需要决策 → telegram_notify_with_actions（带选项按钮）
-            - 简单更新 → telegram_notify（无按钮）
-
-            退出方式：
-            - Telegram 发送 "退出" 或 "exit"
-            - Claude Code 按 Ctrl+C 或 ESC
-
-            轮询策略：
-            - 前10分钟：每30秒检查一次
-            - 10分钟-1小时：每60秒检查一次
-            - 1小时以上：每120秒检查一次
-
-            参数：
-            - current_status: 当前任务状态的简短总结（1-2句话）
-            - max_wait: 每次等待的最长时间（秒），默认604800（7天）
-            - silent: 静默模式（不发送等待提示，默认 false）
-              - 首次进入时使用 false（发送提示）
-              - 后续循环使用 true（减少噪音）
-
-            返回：
-            - next_instruction: 用户的下一步指令
-            - should_exit: 是否应该退出无人值守模式
-            - interrupted: 是否被用户中断（Ctrl+C/ESC）
-            """,
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "current_status": {
-                        "type": "string",
-                        "description": "当前任务状态描述"
-                    },
-                    "max_wait": {
-                        "type": "integer",
-                        "description": "最长等待时间（秒），默认604800（7天）",
-                        "default": 604800
-                    }
-                },
-                "required": []
-            }
-        )
-    ]
-
-
-@server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    """Handle tool calls"""
-
-    # Validate configuration
-    try:
-        config.validate_config()
-    except ValueError as e:
-        return [TextContent(type="text", text=f"配置错误: {str(e)}")]
-
-    session_id = get_session_id()
-
-    # Ensure session is registered (lazy registration)
-    await ensure_session_registered(session_id)
-
-    session = registry.get(session_id)
-
-    if name == "telegram_notify":
-        return await handle_telegram_notify(session, arguments)
-    elif name == "telegram_notify_with_actions":
-        return await handle_telegram_notify_with_actions(session, arguments)
-    elif name == "telegram_wait_reply":
-        return await handle_telegram_wait_reply(session, arguments)
-    elif name == "telegram_send":
-        return await handle_telegram_send(session, arguments)
-    elif name == "telegram_send_code":
-        return await handle_telegram_send_code(session, arguments)
-    elif name == "telegram_send_image":
-        return await handle_telegram_send_image(session, arguments)
-    elif name == "telegram_send_file":
-        return await handle_telegram_send_file(session, arguments)
-    elif name == "telegram_get_context_info":
-        return await handle_telegram_get_context_info(session, arguments)
-    elif name == "telegram_unattended_mode":
-        return await handle_telegram_unattended_mode(session, arguments)
-    else:
-        return [TextContent(type="text", text=f"Unknown tool: {name}")]
-
-
-async def handle_telegram_notify(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_notify tool"""
-    event = arguments.get("event")
-    summary = arguments.get("summary", "")
-    details = arguments.get("details", "")
-
-    # Validate summary length
-    if len(summary) > 200:
-        return [TextContent(
-            type="text",
-            text="错误: summary 过长，请精炼到200字以内"
-        )]
-
-    # Format message
-    emoji = {
-        "completed": "✅",
-        "error": "❌",
-        "question": "❓",
-        "progress": "⏳"
-    }
-
-    message = f"{emoji.get(event, '🔔')} [`{session.session_id}`]\n{summary}"
-
-    if details:
-        message += f"\n\n━━━━━━━━━━━━\n📝 详情:\n{details}"
-
-    # Update session
-    session.last_message = summary
-    session.update_activity()
-    registry.update_session(session)  # Save to shared storage
-
-    # Send to Telegram
-    try:
-        await send_telegram_message(session.chat_id, message)
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送通知到 Telegram (会话: {session.session_id})"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_notify_with_actions(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_notify_with_actions tool"""
-    event = arguments.get("event")
-    summary = arguments.get("summary", "")
-    details = arguments.get("details", "")
-    actions = arguments.get("actions", [])
-    
-    # Validate summary length
-    if len(summary) > 200:
-        return [TextContent(
-            type="text",
-            text="错误: summary 过长，请精炼到200字以内"
-        )]
-    
-    # Validate actions count
-    if len(actions) > 4:
-        return [TextContent(
-            type="text",
-            text="错误: 最多只能提供 4 个操作按钮"
-        )]
-    
-    # Format message
-    emoji_map = {
-        "completed": "✅",
-        "error": "❌",
-        "question": "❓",
-        "progress": "⏳"
-    }
-    
-    message = f"{emoji_map.get(event, '🔔')} [`{session.session_id}`]\n{summary}"
-    
-    if details:
-        message += f"\n\n━━━━━━━━━━━━\n📝 详情:\n{details}"
-    
-    # Add hint about buttons
-    if actions:
-        message += "\n\n💡 这些是建议的下一步，你也可以直接发送其他指令"
-    
-    # Update session
-    session.last_message = summary
-    session.update_activity()
-    registry.update_session(session)
-    
-    # Send to Telegram with buttons
-    try:
-        import httpx
-        import json
-        import hashlib
-        import time
-        from pathlib import Path
-        
-        # Create inline keyboard
-        keyboard = []
-        action_store = {}
-        
-        for idx, action in enumerate(actions):
-            emoji_prefix = action.get("emoji", "")
-            text = f"{emoji_prefix} {action['text']}" if emoji_prefix else action['text']
-            
-            # Generate unique action ID
-            action_id = hashlib.md5(
-                f"{session.session_id}:{time.time()}:{idx}".encode()
-            ).hexdigest()[:16]
-            
-            # Store action command
-            action_store[action_id] = {
-                "session_id": session.session_id,
-                "command": action["action"],
-                "timestamp": time.time()
-            }
-            
-            keyboard.append([{
-                "text": text,
-                "callback_data": f"exec:{action_id}"
-            }])
-        
-        # Save action store to a temporary file
-        if action_store:
-            actions_file = Path.home() / ".telegram-mcp-actions.json"
-            
-            # Load existing actions
-            existing_actions = {}
-            if actions_file.exists():
+            if client_info is not None:
+                client_name = str(getattr(client_info, "name", "") or "")
+            caps = getattr(mcp_sess, "client_capabilities", None)
+            if caps and getattr(caps, "roots", None) is not None:
                 try:
-                    with open(actions_file, 'r') as f:
-                        existing_actions = json.load(f)
+                    roots_res = await asyncio.wait_for(mcp_sess.list_roots(), timeout=2.0)
+                    for root in getattr(roots_res, "roots", []) or []:
+                        local = _uri_to_local_path(str(root.uri))
+                        if local:
+                            root_path = local
+                            break
                 except Exception:
                     pass
-            
-            # Merge and save
-            existing_actions.update(action_store)
-            
-            # Clean old actions (older than 1 hour)
-            current_time = time.time()
-            existing_actions = {
-                k: v for k, v in existing_actions.items()
-                if current_time - v.get("timestamp", 0) < 3600
-            }
-            
-            with open(actions_file, 'w') as f:
-                json.dump(existing_actions, f, indent=2)
-        
-        # Send message with inline keyboard
-        url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage"
-        
-        payload = {
-            "chat_id": session.chat_id,
-            "text": message,
-            "parse_mode": "Markdown"
-        }
-        
-        if keyboard:
-            payload["reply_markup"] = {"inline_keyboard": keyboard}
-        
-        async with httpx.AsyncClient() as client:
+        except Exception:
+            pass
+        return client_name, root_path
+
+    async def ensure_session(
+        self,
+        ctx: Context | None,
+        *,
+        explicit_name: str = "",
+        project_path: str = "",
+        current_task: str = "",
+        alias: str = "",
+        announce: bool = True,
+    ) -> SessionRecord:
+        """Lazily register or update the session bound to this MCP connection."""
+        conn_key = self._conn_key(ctx)
+        existing_sid = self._conn_sessions.get(conn_key)
+
+        if existing_sid:
+            sess = self.store.get_session(existing_sid)
+            if sess:
+                updates: dict[str, Any] = {"pid": os.getpid(), "heartbeat_at": time.time()}
+                if project_path:
+                    updates["project_path"] = str(Path(project_path).expanduser().resolve())
+                if current_task:
+                    updates["current_task"] = current_task[:200]
+                if sess.status == "offline":
+                    updates["status"] = "running"
+                sess = self.store.update_session(existing_sid, **updates) or sess
+                if alias:
+                    self.store.set_alias(existing_sid, alias)
+                    sess = self.store.get_session(existing_sid) or sess
+                return sess
+
+        mcp_client_name, root_path = await self._inspect_mcp_context(ctx)
+        client_type = detect_client_type(self.settings, mcp_client_name)
+        if project_path:
+            resolved_path = str(Path(project_path).expanduser().resolve())
+        elif root_path:
+            resolved_path = root_path
+        else:
+            resolved_path = _default_cwd()
+
+        if explicit_name.strip():
+            session_id = sanitize_slug(explicit_name, fallback="session", max_len=40)
+        elif self.settings.session_id:
+            session_id = self.settings.session_id
+        else:
+            session_id = generate_session_id(_client_prefix(client_type), resolved_path)
+
+        session = self.store.upsert_session(
+            session_id,
+            client_type=client_type,
+            project_path=resolved_path,
+            chat_id=self.settings.primary_chat_id,
+            pid=os.getpid(),
+            status="running",
+            current_task=current_task[:200] if current_task else "",
+            alias=alias.strip() or None,
+            metadata={"mcp_client_name": mcp_client_name} if mcp_client_name else None,
+        )
+        self._conn_sessions[conn_key] = session.session_id
+        self._ensure_heartbeat_running()
+
+        if announce and self.settings.bot_token and self.settings.primary_chat_id:
             try:
-                # Try with Markdown first
-                response = await client.post(url, json=payload, timeout=10.0)
-                response.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code == 400:
-                    # Markdown parsing failed, retry without parse_mode
-                    logger.warning(f"Markdown parsing failed, retrying as plain text")
-                    payload.pop("parse_mode", None)
-                    response = await client.post(url, json=payload, timeout=10.0)
-                    response.raise_for_status()
-                else:
-                    raise
-        
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送通知到 Telegram (会话: {session.session_id}, 包含 {len(actions)} 个操作按钮)"
-        )]
-    except Exception as e:
-        logger.error(f"Failed to send notification with actions: {e}")
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_wait_reply(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_wait_reply tool"""
-    max_wait = arguments.get("max_wait", config.TELEGRAM_MAX_WAIT)
-
-    logger.info(f"Session {session.session_id} waiting for reply (max {max_wait}s)")
-
-    # Mark session as waiting
-    session.set_waiting()
-    registry.update_session(session)  # Save to shared storage
-
-    # Poll for messages
-    start_time = time.time()
-
-    try:
-        while True:
-            elapsed = time.time() - start_time
-
-            # Check timeout
-            if elapsed >= max_wait:
-                session.set_running()
-                registry.update_session(session)  # Save to shared storage
-                logger.info(f"Session {session.session_id} wait timeout")
-                return [TextContent(
-                    type="text",
-                    text=f"超时: 等待了 {int(elapsed)} 秒未收到回复"
-                )]
-
-            # Check message queue
-            if message_queue.has_messages(session.session_id):
-                reply = message_queue.pop(session.session_id)
-                session.set_running()
-                registry.update_session(session)  # Save to shared storage
-                logger.info(f"Session {session.session_id} received reply: {reply}")
-                return [TextContent(
-                    type="text",
-                    text=f"用户回复: {reply}"
-                )]
-
-            # Progressive polling
-            interval = get_poll_interval(elapsed)
-            logger.debug(f"Session {session.session_id} polling (interval={interval}s, elapsed={int(elapsed)}s)")
-            await asyncio.sleep(interval)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        session.set_running()
-        registry.update_session(session)  # Save to shared storage
-        logger.info(f"Session {session.session_id} wait interrupted by user")
-        return [TextContent(
-            type="text",
-            text=f"⚠️ 等待被用户中断 (Ctrl+C)\n\n已等待: {int(time.time() - start_time)} 秒\n\n你可以继续正常对话。"
-        )]
-
-
-async def handle_telegram_send(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_send tool"""
-    message = arguments.get("message", "")
-
-    # Auto-truncate if too long
-    if len(message) > 300:
-        message = message[:280] + "\n\n... [消息过长已截断，建议使用 telegram_notify]"
-
-    # Format message
-    formatted = f"🤖 [`{session.session_id}`]\n{message}"
-
-    # Update session
-    session.last_message = message
-    session.update_activity()
-    registry.update_session(session)  # Save to shared storage
-
-    # Send to Telegram
-    try:
-        await send_telegram_message(session.chat_id, formatted)
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送消息到 Telegram (会话: {session.session_id})"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_send_image(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_send_image tool"""
-    image_path = arguments.get("image_path", "")
-    caption = arguments.get("caption", "")
-
-    if not image_path:
-        return [TextContent(type="text", text="错误: image_path 参数不能为空")]
-
-    # Resolve image path (relative to project or absolute)
-    if not os.path.isabs(image_path):
-        full_path = os.path.join(session.project_path, image_path)
-    else:
-        full_path = image_path
-
-    # Check if file exists
-    if not os.path.exists(full_path):
-        return [TextContent(
-            type="text",
-            text=f"❌ 图片文件不存在: {image_path}"
-        )]
-
-    if not os.path.isfile(full_path):
-        return [TextContent(
-            type="text",
-            text=f"❌ 不是文件（可能是目录）: {image_path}"
-        )]
-
-    # Build caption
-    if not caption:
-        caption = f"🖼️ [{session.session_id}] {image_path}"
-    else:
-        caption = f"🖼️ [{session.session_id}] {caption}"
-
-    # Update session
-    session.update_activity()
-
-    # Send image to Telegram using HTTP API
-    try:
-        import httpx
-
-        url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendPhoto"
-
-        with open(full_path, 'rb') as f:
-            files = {'photo': (os.path.basename(image_path), f, 'image/jpeg')}
-            data = {
-                'chat_id': session.chat_id,
-                'caption': caption
-            }
-
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, files=files, data=data, timeout=30.0)
-                response.raise_for_status()
-
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送图片到 Telegram (会话: {session.session_id}, 图片: {image_path})"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送图片失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_send_code(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_send_code tool"""
-    code = arguments.get("code", "")
-    language = arguments.get("language", "")
-    caption = arguments.get("caption", "")
-
-    if not code:
-        return [TextContent(type="text", text="错误: code 参数不能为空")]
-
-    # Build message
-    if caption:
-        message = f"📝 [`{session.session_id}`] {caption}\n\n"
-    else:
-        message = f"💻 [`{session.session_id}`] 代码段\n\n"
-
-    # Add code block with syntax highlighting
-    message += f"```{language}\n{code}\n```"
-
-    # Update session
-    session.update_activity()
-
-    # Send to Telegram
-    try:
-        await send_telegram_message(session.chat_id, message)
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送代码段到 Telegram (会话: {session.session_id}, 语言: {language or '未指定'})"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送代码段失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_get_context_info(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_get_context_info tool"""
-    import platform
-    from datetime import datetime
-
-    token_used = arguments.get("token_used", 0)
-    token_total = arguments.get("token_total", 1000000)
-
-    # Gather context information
-    info_parts = []
-
-    info_parts.append("📊 会话上下文信息")
-    info_parts.append("━━━━━━━━━━━━━━━━")
-    info_parts.append(f"🆔 会话 ID: {session.session_id}")
-    info_parts.append(f"📁 项目路径: {session.project_path}")
-    info_parts.append(f"📂 当前目录: {os.getcwd()}")
-
-    # Token usage (if provided)
-    if token_used > 0:
-        token_remaining = token_total - token_used
-        usage_percent = (token_used / token_total) * 100
-
-        info_parts.append("")
-        info_parts.append("💾 Token 使用情况:")
-        info_parts.append(f"- 已使用: {token_used:,} tokens")
-        info_parts.append(f"- 总容量: {token_total:,} tokens")
-        info_parts.append(f"- 剩余: {token_remaining:,} tokens")
-        info_parts.append(f"- 使用率: {usage_percent:.1f}%")
-
-    # Session timing
-    created = datetime.fromisoformat(session.created_at)
-    last_active = datetime.fromisoformat(session.last_active)
-    uptime = (datetime.now() - created).total_seconds()
-
-    info_parts.append("")
-    info_parts.append("⏱️  会话时间:")
-    info_parts.append(f"- 创建时间: {created.strftime('%Y-%m-%d %H:%M:%S')}")
-
-    if uptime < 60:
-        info_parts.append(f"- 运行时长: {int(uptime)} 秒")
-    elif uptime < 3600:
-        info_parts.append(f"- 运行时长: {int(uptime / 60)} 分钟")
-    elif uptime < 86400:
-        info_parts.append(f"- 运行时长: {int(uptime / 3600)} 小时")
-    else:
-        info_parts.append(f"- 运行时长: {int(uptime / 86400)} 天")
-
-    # System info
-    info_parts.append("")
-    info_parts.append("🖥️  系统环境:")
-    info_parts.append(f"- 操作系统: {platform.system()} {platform.release()}")
-    info_parts.append(f"- Python: {platform.python_version()}")
-    info_parts.append(f"- 状态: {session.status}")
-
-    # Telegram config
-    info_parts.append("")
-    info_parts.append("📱 Telegram 配置:")
-    info_parts.append(f"- 最长等待: {config.TELEGRAM_MAX_WAIT // 86400} 天")
-    info_parts.append(f"- 轮询: {config.POLL_INTERVALS[0]}s → {config.POLL_INTERVALS[1]}s → {config.POLL_INTERVALS[2]}s")
-
-    message = "\n".join(info_parts)
-
-    # Update session
-    session.update_activity()
-
-    # Send to Telegram
-    try:
-        await send_telegram_message(session.chat_id, message)
-        return [TextContent(
-            type="text",
-            text=f"✅ 上下文信息已发送到 Telegram (会话: {session.session_id})\n\n💡 提示：下次调用时传入 token_used 参数可显示 token 使用量"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_send_file(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_send_file tool"""
-    file_path = arguments.get("file_path", "")
-    caption = arguments.get("caption", "")
-
-    if not file_path:
-        return [TextContent(type="text", text="错误: file_path 参数不能为空")]
-
-    # Resolve file path (relative to project or absolute)
-    if not os.path.isabs(file_path):
-        full_path = os.path.join(session.project_path, file_path)
-    else:
-        full_path = file_path
-
-    # Check if file exists
-    if not os.path.exists(full_path):
-        return [TextContent(
-            type="text",
-            text=f"❌ 文件不存在: {file_path}"
-        )]
-
-    if not os.path.isfile(full_path):
-        return [TextContent(
-            type="text",
-            text=f"❌ 不是文件（可能是目录）: {file_path}"
-        )]
-
-    # Build caption
-    if not caption:
-        caption = f"📄 [{session.session_id}] {file_path}"
-    else:
-        caption = f"📄 [{session.session_id}] {caption}"
-
-    # Update session
-    session.update_activity()
-
-    # Send file to Telegram using HTTP API
-    try:
-        import httpx
-
-        url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendDocument"
-
-        with open(full_path, 'rb') as f:
-            files = {'document': (os.path.basename(file_path), f, 'application/octet-stream')}
-            data = {
-                'chat_id': session.chat_id,
-                'caption': caption
-            }
-
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, files=files, data=data, timeout=60.0)
-                response.raise_for_status()
-
-        return [TextContent(
-            type="text",
-            text=f"✅ 已发送文件到 Telegram (会话: {session.session_id}, 文件: {file_path})"
-        )]
-    except Exception as e:
-        return [TextContent(
-            type="text",
-            text=f"❌ 发送文件失败: {str(e)}"
-        )]
-
-
-async def handle_telegram_unattended_mode(session, arguments: dict) -> list[TextContent]:
-    """Handle telegram_unattended_mode tool"""
-    current_status = arguments.get("current_status", "")
-    max_wait = arguments.get("max_wait", config.TELEGRAM_MAX_WAIT)
-
-    # Update session state
-    session.last_message = current_status
-    session.update_activity()
-    session.set_waiting()
-    registry.update_session(session)  # Save to shared storage
-
-    # Silent waiting - no notification sent
-    # User should call telegram_notify before calling this tool
-    logger.info(f"Session {session.session_id} in unattended mode, waiting for instruction (silent)")
-
-    start_time = time.time()
-
-    try:
-        while True:
-            elapsed = time.time() - start_time
-
-            # Check timeout
-            if elapsed >= max_wait:
-                session.set_running()
-                registry.update_session(session)  # Save to shared storage
-                logger.info(f"Session {session.session_id} unattended mode timeout")
-                return [TextContent(
-                    type="text",
-                    text=f"⏱️ 超时: 等待了 {int(elapsed)} 秒未收到指令\n\n建议：可以继续调用此工具重新进入等待，或者退出无人值守模式。"
-                )]
-
-            # Check message queue
-            if message_queue.has_messages(session.session_id):
-                reply = message_queue.pop(session.session_id)
-                session.set_running()
-                registry.update_session(session)  # Save to shared storage
-                logger.info(f"Session {session.session_id} received instruction: {reply}")
-
-                # Check if user wants to exit
-                if reply.lower() in ['退出', 'exit', 'quit', '结束']:
-                    return [TextContent(
-                        type="text",
-                        text=f"🚪 已退出无人值守模式\n\n用户指令: {reply}\n\n你可以继续正常对话，不再自动循环。"
-                    )]
-
-                # Return the instruction
-                return [TextContent(
-                    type="text",
-                    text=f"📨 收到新指令: {reply}\n\n请执行此指令，完成后再次调用 telegram_unattended_mode 继续循环。"
-                )]
-
-            # Progressive polling
-            interval = get_poll_interval(elapsed)
-            logger.debug(f"Session {session.session_id} unattended mode polling (interval={interval}s, elapsed={int(elapsed)}s)")
-            await asyncio.sleep(interval)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        session.set_running()
-        registry.update_session(session)  # Save to shared storage
-        logger.info(f"Session {session.session_id} unattended mode interrupted by user")
-        return [TextContent(
-            type="text",
-            text=f"⚠️ 无人值守模式被用户中断 (Ctrl+C)\n\n已运行: {int(time.time() - start_time)} 秒\n\n已退出无人值守模式，你可以继续正常对话。"
-        )]
+                header = format_session_header(
+                    session.session_id,
+                    alias=session.alias,
+                    client_type=session.client_type,
+                    event_icon="🟢",
+                    title="新会话已接入",
+                )
+                msg = (
+                    f"{header}\n"
+                    f"🤖 客户端: {client_badge(session.client_type)}\n"
+                    f"📁 目录: <code>{escape_html(session.project_path or '(未指定)')}</code>\n"
+                    f"💡 发送 <code>/use {escape_html(session.short_name)}</code> 锁定此会话，或直接左滑回复本消息"
+                )
+                await self.api.send_message(
+                    session.chat_id,
+                    msg,
+                    parse_mode="HTML",
+                    disable_notification=True,
+                    session_id=session.session_id,
+                )
+            except Exception as exc:
+                logger.warning("Failed to send session registration notice: %s", exc)
+
+        return session
+
+    def _ensure_heartbeat_running(self) -> None:
+        if self._heartbeat_task is None or self._heartbeat_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+                self._heartbeat_task = loop.create_task(self._heartbeat_loop())
+            except RuntimeError:
+                pass
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.settings.heartbeat_interval)
+                for sid in list(self._conn_sessions.values()):
+                    try:
+                        self.store.heartbeat(sid, pid=os.getpid())
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            raise
+
+    async def shutdown(self) -> None:
+        if self._heartbeat_task and not self._heartbeat_task.done():
+            self._heartbeat_task.cancel()
+            try:
+                await self._heartbeat_task
+            except asyncio.CancelledError:
+                pass
+        for sid in list(self._conn_sessions.values()):
+            try:
+                self.store.mark_offline(sid)
+            except Exception:
+                pass
+        self._conn_sessions.clear()
+
+    async def wait_for_reply(
+        self,
+        session: SessionRecord,
+        ctx: Context | None,
+        *,
+        timeout_seconds: float,
+        question_id: str | None = None,
+        status_note: str = "",
+    ) -> tuple[InboxMessage | None, float, bool]:
+        """Poll local SQLite inbox with fast wakeup & MCP progress keepalives."""
+        update_fields: dict[str, Any] = {"status": "waiting", "heartbeat_at": time.time()}
+        if status_note:
+            update_fields["current_task"] = status_note[:200]
+        self.store.update_session(session.session_id, **update_fields)
+
+        start = time.time()
+        last_progress = start
+        last_heartbeat = start
+
+        try:
+            while True:
+                msg = self.store.pop_inbox(session.session_id, question_id=question_id)
+                if msg is not None:
+                    self.store.update_session(
+                        session.session_id, status="running", heartbeat_at=time.time()
+                    )
+                    return msg, time.time() - start, False
+
+                now = time.time()
+                elapsed = now - start
+                if elapsed >= timeout_seconds:
+                    self.store.heartbeat(session.session_id, pid=os.getpid(), status="waiting")
+                    return None, elapsed, False
+
+                if now - last_heartbeat >= self.settings.heartbeat_interval:
+                    self.store.heartbeat(session.session_id, pid=os.getpid(), status="waiting")
+                    last_heartbeat = now
+
+                if ctx is not None and (now - last_progress >= self.settings.progress_interval):
+                    try:
+                        await ctx.report_progress(
+                            progress=round(elapsed, 1),
+                            total=float(timeout_seconds),
+                            message=f"Waiting for Telegram reply ({int(elapsed)}s / {int(timeout_seconds)}s)...",
+                        )
+                    except Exception:
+                        pass
+                    last_progress = now
+
+                interval = _local_poll_interval(
+                    elapsed, self.settings.local_poll_min, self.settings.local_poll_max
+                )
+                remaining = max(0.05, timeout_seconds - elapsed)
+                await asyncio.sleep(min(interval, remaining))
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            self.store.update_session(
+                session.session_id, status="running", heartbeat_at=time.time()
+            )
+            return None, time.time() - start, True
+
+
+def _format_received_message(msg: InboxMessage, mode: str) -> str:
+    """Format an inbound Telegram message clearly for the LLM."""
+    text = msg.content.strip()
+    att_block = ""
+    if msg.attachments:
+        lines = [
+            f"- {a.get('type', 'file')}: {a.get('path')}"
+            for a in msg.attachments
+            if a.get("path")
+        ]
+        if lines:
+            att_block = "\n\nAttachments saved locally:\n" + "\n".join(lines)
+
+    if mode == "unattended" and text.lower() in EXIT_KEYWORDS:
+        return (
+            f"[EXIT_REMOTE_MODE]\n"
+            f"User requested to exit remote-control / unattended mode: {text}\n"
+            f"Acknowledge briefly and return to normal local interaction."
+        )
+
+    if mode == "unattended":
+        return (
+            f"[TELEGRAM_INSTRUCTION]\n"
+            f"{text}{att_block}\n\n"
+            f"Execute this instruction. When done (or if you need a decision), "
+            f"report via `telegram_report` (or ask via `telegram_ask`) and call `telegram_wait(mode='unattended')` to continue the loop."
+        )
+
+    return f"[TELEGRAM_REPLY]\n{text}{att_block}"
+
+
+def create_mcp_server(
+    settings: Settings | None = None,
+    store: StateStore | None = None,
+    api: TelegramClient | None = None,
+) -> tuple[MCPServer, ServerRuntime]:
+    """Create and configure the pure Telegram MCP v2 server and its runtime state."""
+    cfg = settings or load_settings()
+    st = store or StateStore()
+    tg_api = api or TelegramClient(cfg.bot_token, store=st)
+    runtime = ServerRuntime(cfg, st, tg_api)
+
+    mcp = MCPServer(
+        name="telegram",
+        title="Telegram Remote Control MCP Server",
+        description=(
+            "100% pure MCP mobile remote control bridge for Antigravity App/CLI, "
+            "Claude Code App/CLI, Claude Desktop, and Codex App/CLI via Telegram."
+        ),
+        instructions=SERVER_INSTRUCTIONS,
+        version="2.0.0",
+    )
+
+    # ------------------------------------------------------------------
+    # Tool 1: telegram_register_session
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_register_session",
+        title="Register or Update Session",
+        description=(
+            "Register or update this session's identity, friendly alias, and actual workspace directory "
+            "(strongly recommended when running inside Desktop Apps like Antigravity App or Claude Desktop "
+            "whose process cwd may be `/` or `$HOME`). Also returns any already-queued user instructions."
+        ),
+        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_register_session(
+        project_path: str = "",
+        session_name: str = "",
+        alias: str = "",
+        current_task: str = "",
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(
+            ctx,
+            explicit_name=session_name,
+            project_path=project_path,
+            current_task=current_task,
+            alias=alias,
+            announce=True,
+        )
+        pending = st.peek_inbox(sess.session_id, limit=5)
+        lines = [
+            f"Session registered: {sess.display_name}",
+            f"- client_type: {sess.client_type}",
+            f"- project_path: {sess.project_path or '(unset)'}",
+            f"- recommended_wait_chunk_sec: {cfg.get_default_wait_seconds(sess.is_desktop_client)}",
+            f"- pending_inbox_messages: {len(pending)}",
+        ]
+        if pending:
+            lines.append("Queued messages preview:")
+            for m in pending:
+                lines.append(f"  - [{m.msg_type}] {m.content[:140]}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Tool 2: telegram_report
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_report",
+        title="Send Structured Report to Telegram",
+        description=(
+            "Send a structured task report (completed / progress / error / info) to the user's Telegram, "
+            "optionally with 1-6 clickable next-step action buttons. Automatically chunks long details and "
+            "records message routing so the user can swipe-reply directly to this session."
+        ),
+        annotations=ToolAnnotations(open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_report(
+        event: Literal["completed", "progress", "error", "info"],
+        summary: str,
+        details: str = "",
+        actions: list[ActionButton] | None = None,
+        project_path: str = "",
+        silent: bool = False,
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(
+            ctx, project_path=project_path, current_task=summary[:140]
+        )
+        action_list = (actions or [])[:6]
+
+        keyboard: list[list[dict[str, str]]] = []
+        for btn in action_list:
+            action_id = secrets.token_hex(6)
+            label = f"{btn.emoji} {btn.text}".strip() if btn.emoji else btn.text
+            st.create_action(
+                action_id=action_id,
+                session_id=sess.session_id,
+                label=label,
+                command=btn.action,
+                action_type="action",
+                ttl_seconds=cfg.action_ttl_seconds,
+            )
+            keyboard.append([{"text": label[:60], "callback_data": f"act:{action_id}"}])
+
+        reply_markup = {"inline_keyboard": keyboard} if keyboard else None
+        messages = format_report_html(
+            sess.session_id,
+            event,
+            summary,
+            alias=sess.alias,
+            client_type=sess.client_type,
+            details=details,
+            has_actions=bool(action_list),
+        )
+
+        st.update_session(sess.session_id, last_summary=summary[:300])
+        st.enqueue_message(sess.session_id, summary, direction="outbound")
+
+        try:
+            await tg_api.send_messages(
+                sess.chat_id,
+                messages,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_notification=silent,
+                session_id=sess.session_id,
+            )
+        except Exception as exc:
+            return f"Failed to send Telegram report: {exc}"
+
+        return (
+            f"Report sent to Telegram (session={sess.display_name}, "
+            f"event={event}, buttons={len(action_list)})."
+        )
+
+    # ------------------------------------------------------------------
+    # Tool 3: telegram_ask (Atomic Question / Approval + Wait)
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_ask",
+        title="Ask User & Wait for Answer",
+        description=(
+            "Atomically send a question, decision prompt, or approval request (with optional clickable buttons) "
+            "to Telegram AND wait for the user's answer in a single tool call. Emits MCP progress heartbeats "
+            "while waiting and returns `[WAIT_CHUNK_TIMEOUT]` safely on short Desktop App windows so you can "
+            "continue waiting via `telegram_wait` without re-sending the question."
+        ),
+        annotations=ToolAnnotations(open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_ask(
+        question: str,
+        options: list[QuestionOption] | None = None,
+        kind: Literal["question", "approval", "decision"] = "question",
+        details: str = "",
+        timeout_seconds: int | None = None,
+        project_path: str = "",
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(
+            ctx, project_path=project_path, current_task=f"[{kind}] {question[:120]}"
+        )
+        question_id = f"q_{secrets.token_hex(5)}"
+        opt_list = (options or [])[:6]
+
+        if kind == "approval" and not opt_list:
+            opt_list = [
+                QuestionOption(text="批准执行", value="APPROVED", emoji="✅"),
+                QuestionOption(text="拒绝/取消", value="REJECTED", emoji="❌"),
+            ]
+
+        keyboard: list[list[dict[str, str]]] = []
+        for opt in opt_list:
+            action_id = secrets.token_hex(6)
+            label = f"{opt.emoji} {opt.text}".strip() if opt.emoji else opt.text
+            st.create_action(
+                action_id=action_id,
+                session_id=sess.session_id,
+                question_id=question_id,
+                label=label,
+                command=opt.value,
+                action_type="approval" if kind == "approval" else "choice",
+                ttl_seconds=cfg.action_ttl_seconds,
+            )
+            keyboard.append([{"text": label[:60], "callback_data": f"act:{action_id}"}])
+
+        reply_markup = {"inline_keyboard": keyboard} if keyboard else None
+        messages = format_question_html(
+            sess.session_id,
+            question,
+            alias=sess.alias,
+            client_type=sess.client_type,
+            kind=kind,
+            details=details,
+            has_options=bool(opt_list),
+        )
+
+        st.update_session(sess.session_id, last_summary=f"[{kind}] {question[:240]}")
+        st.enqueue_message(sess.session_id, question, direction="outbound")
+
+        try:
+            await tg_api.send_messages(
+                sess.chat_id,
+                messages,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                session_id=sess.session_id,
+                question_id=question_id,
+            )
+        except Exception as exc:
+            return f"Failed to send question to Telegram: {exc}"
+
+        wait_sec = (
+            max(5, min(int(timeout_seconds), cfg.max_wait))
+            if timeout_seconds is not None
+            else cfg.get_default_wait_seconds(sess.is_desktop_client)
+        )
+        reply, elapsed, interrupted = await runtime.wait_for_reply(
+            sess,
+            ctx,
+            timeout_seconds=wait_sec,
+            question_id=question_id,
+            status_note=f"等待回答: {question[:100]}",
+        )
+        if interrupted:
+            return f"[WAIT_INTERRUPTED]\nWaiting for answer was interrupted locally after {int(elapsed)}s."
+        if reply is None:
+            return (
+                f"[WAIT_CHUNK_TIMEOUT]\n"
+                f"No answer received within {int(elapsed)}s (question_id={question_id}).\n"
+                f"The question is still visible on the user's phone. Call `telegram_wait(mode='reply', timeout_seconds={wait_sec})` "
+                f"to keep waiting WITHOUT re-sending the question."
+            )
+        return _format_received_message(reply, mode="reply")
+
+    # ------------------------------------------------------------------
+    # Tool 4: telegram_wait
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_wait",
+        title="Wait for Telegram Instruction or Reply",
+        description=(
+            "Wait for the user's next instruction (in unattended remote-control mode) or reply from Telegram. "
+            "Drains any already-queued message immediately, wakes up within 0.5s of user input, emits MCP progress "
+            "keepalives, and returns `[WAIT_CHUNK_TIMEOUT]` cleanly on Desktop App windows so you can re-call "
+            "`telegram_wait` seamlessly without losing state."
+        ),
+        annotations=ToolAnnotations(open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_wait(
+        mode: Literal["unattended", "reply"] = "unattended",
+        status_note: str = "",
+        timeout_seconds: int | None = None,
+        notify_waiting: bool = False,
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(ctx, current_task=status_note[:140])
+
+        if notify_waiting:
+            try:
+                header = format_session_header(
+                    sess.session_id,
+                    alias=sess.alias,
+                    client_type=sess.client_type,
+                    event_icon="⏸️",
+                    title="等待指令",
+                )
+                body = f"{header}\n{escape_html(status_note or '会话已就绪，请发送下一步指令。')}"
+                await tg_api.send_message(
+                    sess.chat_id,
+                    body,
+                    parse_mode="HTML",
+                    disable_notification=True,
+                    session_id=sess.session_id,
+                )
+            except Exception as exc:
+                logger.warning("Failed to send waiting notice: %s", exc)
+
+        wait_sec = (
+            max(5, min(int(timeout_seconds), cfg.max_wait))
+            if timeout_seconds is not None
+            else cfg.get_default_wait_seconds(sess.is_desktop_client)
+        )
+        reply, elapsed, interrupted = await runtime.wait_for_reply(
+            sess,
+            ctx,
+            timeout_seconds=wait_sec,
+            status_note=status_note or ("无人值守待命中" if mode == "unattended" else "等待回复"),
+        )
+        if interrupted:
+            return (
+                f"[WAIT_INTERRUPTED]\n"
+                f"Wait interrupted locally after {int(elapsed)}s. Exited remote wait loop."
+            )
+        if reply is None:
+            return (
+                f"[WAIT_CHUNK_TIMEOUT]\n"
+                f"No Telegram message received within {int(elapsed)}s.\n"
+                f"To keep remote-control mode active seamlessly, immediately call "
+                f"`telegram_wait(mode='{mode}', timeout_seconds={wait_sec})` without sending duplicate notifications."
+            )
+        return _format_received_message(reply, mode=mode)
+
+    # ------------------------------------------------------------------
+    # Tool 5: telegram_check_inbox
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_check_inbox",
+        title="Check Telegram Inbox (Non-Blocking)",
+        description=(
+            "Immediately check if the user has sent any queued instructions, hints, or stop commands "
+            "from Telegram without blocking. Ideal to call between steps during long autonomous tasks."
+        ),
+        annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False),
+        structured_output=False,
+    )
+    async def telegram_check_inbox(
+        consume: bool = True,
+        limit: int = 5,
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(ctx, announce=False)
+        max_items = max(1, min(limit, 20))
+        items: list[InboxMessage] = []
+        if consume:
+            for _ in range(max_items):
+                msg = st.pop_inbox(sess.session_id)
+                if msg is None:
+                    break
+                items.append(msg)
+        else:
+            items = st.peek_inbox(sess.session_id, limit=max_items)
+
+        if not items:
+            return f"[INBOX_EMPTY] No pending Telegram messages for session {sess.display_name}."
+
+        lines = [f"[INBOX_MESSAGES count={len(items)} consumed={consume}]"]
+        for idx, m in enumerate(items, 1):
+            lines.append(f"{idx}. ({m.msg_type}) {m.content}")
+            for att in m.attachments:
+                if att.get("path"):
+                    lines.append(f"   attachment: {att['path']}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Tool 6: telegram_send_code
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_send_code",
+        title="Send Code Snippet or Diff",
+        description=(
+            "Send a syntax-highlighted code snippet or git diff to Telegram. "
+            "Automatically uploads as a downloadable file if the snippet exceeds Telegram's message limit."
+        ),
+        annotations=ToolAnnotations(open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_send_code(
+        code: str,
+        language: str = "",
+        caption: str = "",
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        if not code.strip():
+            return "Error: code must not be empty."
+
+        sess = await runtime.ensure_session(ctx)
+        try:
+            await tg_api.send_code(
+                sess.chat_id,
+                code,
+                language=language,
+                caption=caption,
+                session_id=sess.session_id,
+                alias=sess.alias,
+                client_type=sess.client_type,
+            )
+            return f"Code snippet sent to Telegram (session={sess.display_name}, language={language or 'plain'})."
+        except Exception as exc:
+            return f"Failed to send code snippet: {exc}"
+
+    # ------------------------------------------------------------------
+    # Tool 7: telegram_send_file
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_send_file",
+        title="Send File or Image to Telegram",
+        description=(
+            "Send a local file, screenshot, chart, or report to Telegram. Images are automatically sent as "
+            "inline photos (unless `as_document=true`); other files are sent as downloadable attachments. "
+            "Relative paths are resolved against the session's `project_path`."
+        ),
+        annotations=ToolAnnotations(open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_send_file(
+        file_path: str,
+        caption: str = "",
+        as_document: bool = False,
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(ctx)
+        raw = Path(file_path).expanduser()
+        target = raw if raw.is_absolute() else (Path(sess.project_path or os.getcwd()) / raw)
+        target = target.resolve()
+
+        if not target.exists():
+            return f"Error: file does not exist: {target}"
+        if not target.is_file():
+            return f"Error: path is not a regular file: {target}"
+
+        label = caption or target.name
+        full_caption = f"📎 [{sess.short_name}] {label}"
+        try:
+            await tg_api.send_file(
+                sess.chat_id,
+                target,
+                caption=full_caption,
+                as_document=as_document,
+                session_id=sess.session_id,
+            )
+            return f"File sent to Telegram: {target.name} (session={sess.display_name})."
+        except Exception as exc:
+            return f"Failed to send file: {exc}"
+
+    # ------------------------------------------------------------------
+    # Tool 8: telegram_session_info (Read-only context & peer overview)
+    # ------------------------------------------------------------------
+    @mcp.tool(
+        name="telegram_session_info",
+        title="Report Session Context & Status",
+        description=(
+            "Inspect and optionally send current session metadata, token usage, uptime, host environment, "
+            "and a read-only list of other active MCP sessions to Telegram."
+        ),
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+        structured_output=False,
+    )
+    async def telegram_session_info(
+        token_used: int = 0,
+        token_total: int = 0,
+        send_to_telegram: bool = True,
+        include_peers: bool = True,
+        ctx: Context | None = None,
+    ) -> str:
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            return f"Configuration error: {exc}"
+
+        sess = await runtime.ensure_session(ctx)
+        st.refresh_liveness(cfg.stale_session_seconds)
+        uptime_s = max(0, int(time.time() - sess.created_at))
+        pending = st.count_pending(sess.session_id)
+
+        lines = [
+            f"📊 <b>会话上下文</b> — <code>{escape_html(sess.display_name)}</code>",
+            "━━━━━━━━━━━━━━━━",
+            f"🤖 客户端: {client_badge(sess.client_type)}",
+            f"📁 目录: <code>{escape_html(sess.project_path or '(未设置)')}</code>",
+            f"⏱️ 状态: {escape_html(sess.status)} · 运行 {uptime_s}s · 队列 {pending}",
+            f"🖥️ 环境: {escape_html(platform.system())} {escape_html(platform.release())} · Python {platform.python_version()}",
+        ]
+        if token_used > 0 and token_total > 0:
+            pct = (token_used / token_total) * 100.0
+            lines.append(f"💾 Token: {token_used:,} / {token_total:,} ({pct:.1f}%)")
+        elif token_used > 0:
+            lines.append(f"💾 Token 已用: {token_used:,}")
+
+        peers = [
+            s for s in st.list_sessions(include_offline=False) if s.session_id != sess.session_id
+        ]
+        if include_peers and peers:
+            lines.append(f"\n🔗 <b>其他在线会话 ({len(peers)})</b>:")
+            for p in peers[:8]:
+                lines.append(
+                    f"• <code>{escape_html(p.short_name)}</code> [{client_badge(p.client_type)}] — {p.status}"
+                )
+
+        html_msg = "\n".join(lines)
+        if send_to_telegram:
+            try:
+                await tg_api.send_message(
+                    sess.chat_id, html_msg, parse_mode="HTML", session_id=sess.session_id
+                )
+            except Exception as exc:
+                return f"Failed to send session info to Telegram: {exc}"
+
+        return json.dumps(
+            {
+                "session": sess.to_dict(),
+                "pending_inbox": pending,
+                "peer_count": len(peers),
+                "sent_to_telegram": send_to_telegram,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    # ------------------------------------------------------------------
+    # Optional Legacy v0.2 Compatibility Aliases (opt-in via env)
+    # ------------------------------------------------------------------
+    if cfg.enable_legacy_tools:
+
+        @mcp.tool(
+            name="telegram_notify_with_actions",
+            description="[Legacy alias] Forwarded to `telegram_report`.",
+            structured_output=False,
+        )
+        async def legacy_notify_with_actions(
+            event: Literal["completed", "error", "question", "progress"] = "completed",
+            summary: str = "",
+            details: str = "",
+            actions: list[ActionButton] | None = None,
+            ctx: Context | None = None,
+        ) -> str:
+            mapped_event: Literal["completed", "progress", "error", "info"] = (
+                "info" if event == "question" else event
+            )
+            return await telegram_report(
+                event=mapped_event, summary=summary, details=details, actions=actions, ctx=ctx
+            )
+
+        @mcp.tool(
+            name="telegram_unattended_mode",
+            description="[Legacy alias] Forwarded to `telegram_wait(mode='unattended')`.",
+            structured_output=False,
+        )
+        async def legacy_unattended_mode(
+            current_status: str = "",
+            max_wait: int | None = None,
+            ctx: Context | None = None,
+        ) -> str:
+            return await telegram_wait(
+                mode="unattended", status_note=current_status, timeout_seconds=max_wait, ctx=ctx
+            )
+
+    # ------------------------------------------------------------------
+    # MCP Prompt & Resource
+    # ------------------------------------------------------------------
+    @mcp.prompt(
+        name="remote_control",
+        title="Start Telegram Remote Control Mode",
+        description="Enter bidirectional Telegram remote-control loop for an optional initial task.",
+    )
+    def prompt_remote_control(task: str = "") -> str:
+        task_line = (
+            f"Start by executing this task:\n{task.strip()}\n"
+            if task.strip()
+            else "First greet the user on Telegram via `telegram_report(event='info', ...)` and await instructions.\n"
+        )
+        return (
+            "Enter Telegram Remote Control Mode:\n"
+            "1. Call `telegram_register_session` with this workspace's `project_path`.\n"
+            f"2. {task_line}"
+            "3. When you need user approval or a decision, use `telegram_ask`.\n"
+            "4. When a step completes, report clearly using `telegram_report` (with 2-4 suggested action buttons).\n"
+            "5. Immediately call `telegram_wait(mode='unattended')` to receive the next instruction from Telegram.\n"
+            "6. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, call `telegram_wait` again silently without re-reporting.\n"
+            "7. Repeat until `[EXIT_REMOTE_MODE]` is received."
+        )
+
+    @mcp.resource(
+        "telegram://sessions",
+        name="active_sessions",
+        title="Active Telegram MCP Sessions",
+        description="Live read-only JSON list of all sessions registered in the shared Telegram MCP state store.",
+        mime_type="application/json",
+    )
+    def resource_sessions() -> str:
+        st.refresh_liveness(cfg.stale_session_seconds)
+        return json.dumps(
+            [s.to_dict() for s in st.list_sessions(include_offline=True)],
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return mcp, runtime

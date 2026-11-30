@@ -1,9 +1,19 @@
-"""Telegram MCP Server - Remote control Claude Code via Telegram"""
+"""Telegram MCP Server v2 — 100% Pure MCP Mobile Remote Control Hub."""
 
-__version__ = "0.2.4"
+__version__ = "2.0.0"
 __author__ = "Ray Volcy"
 __license__ = "MIT"
 
-from . import server, bot, config, session, message_queue
+from . import bot, clients, config, daemon, leader, server, storage, telegram_api
 
-__all__ = ["server", "bot", "config", "session", "message_queue"]
+__all__ = [
+    "__version__",
+    "bot",
+    "clients",
+    "config",
+    "daemon",
+    "leader",
+    "server",
+    "storage",
+    "telegram_api",
+]

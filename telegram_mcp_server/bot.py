@@ -1,779 +1,1073 @@
-"""Telegram Bot handlers"""
-import os
-import logging
-from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+"""Telegram Bot Mobile Control Center for Telegram MCP Server v2 (100% Pure MCP).
 
-from .session import registry
-from .message_queue import message_queue
-from . import config
+Routes user instructions, replies, approvals, screenshots, and files between
+your phone and official Antigravity / Claude Code / Codex sessions connected via MCP.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from .config import Settings, get_uploads_dir
+from .storage import SessionRecord, StateStore
+from .telegram_api import TelegramClient, client_badge, client_icon, escape_html
 
 logger = logging.getLogger(__name__)
 
-# User context management
-user_contexts = {}  # {user_id: {"active_session": session_id}}
-pending_messages = {}  # {user_id: message_text}
+STATUS_LABELS: dict[str, tuple[str, str]] = {
+    "waiting": ("⏸️", "等待回复"),
+    "running": ("▶️", "运行中"),
+    "idle": ("💤", "空闲"),
+    "error": ("⚠️", "出错"),
+    "offline": ("⚫", "已离线"),
+}
 
 
-def format_time_ago(iso_time: str) -> str:
-    """Format ISO timestamp as human-readable time ago"""
+def format_time_ago(ts: float) -> str:
+    diff = max(0.0, time.time() - ts)
+    if diff < 60:
+        return f"{int(diff)}秒前"
+    if diff < 3600:
+        return f"{int(diff // 60)}分钟前"
+    if diff < 86400:
+        return f"{int(diff // 3600)}小时前"
+    return f"{int(diff // 86400)}天前"
+
+
+def resolve_safe_workspace_path(project_path: str, relative_path: str) -> Path | None:
+    """Resolve `relative_path` safely inside `project_path`, preventing traversal."""
+    if not project_path:
+        return None
     try:
-        dt = datetime.fromisoformat(iso_time)
-        now = datetime.now()
-        diff = (now - dt).total_seconds()
-
-        if diff < 60:
-            return f"{int(diff)}秒前"
-        elif diff < 3600:
-            return f"{int(diff / 60)}分钟前"
-        elif diff < 86400:
-            return f"{int(diff / 3600)}小时前"
-        else:
-            return f"{int(diff / 86400)}天前"
-    except:
-        return iso_time
+        root = Path(project_path).expanduser().resolve()
+        candidate = (root / relative_path).resolve()
+        if candidate == root or candidate.is_relative_to(root):
+            return candidate
+    except Exception:
+        return None
+    return None
 
 
-async def cmd_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """List all active sessions"""
-    sessions = registry.list_all()
+class TelegramBotHub:
+    """Stateful Telegram Bot controller backed by shared SQLite WAL StateStore."""
 
-    if not sessions:
-        await update.message.reply_text("没有活跃会话")
-        return
+    def __init__(
+        self,
+        settings: Settings,
+        store: StateStore,
+        api: TelegramClient | None = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.api = api or TelegramClient(settings.bot_token, store=store)
 
-    text = "📋 活跃会话：\n\n"
-    for i, (sid, session) in enumerate(sessions.items(), 1):
-        status_emoji = {
-            "running": "▶️",
-            "waiting": "⏸️",
-            "idle": "⏹️"
-        }.get(session.status, "❓")
+    # ------------------------------------------------------------------
+    # Authorization & Helpers
+    # ------------------------------------------------------------------
 
-        text += (
-            f"{i}️⃣ {status_emoji} `{sid}`\n"
-            f"   📁 `{session.project_path}`\n"
-            f"   🕐 {format_time_ago(session.last_active)}\n\n"
+    def _is_authorized(self, update: Update) -> bool:
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        user_id = update.effective_user.id if update.effective_user else None
+        ok = self.settings.is_chat_authorized(chat_id, user_id)
+        if not ok:
+            logger.warning(
+                "Rejected unauthorized Telegram access from chat_id=%s user_id=%s",
+                chat_id,
+                user_id,
+            )
+        return ok
+
+    def _user_id(self, update: Update) -> str:
+        if update.effective_user:
+            return str(update.effective_user.id)
+        if update.effective_chat:
+            return str(update.effective_chat.id)
+        return "0"
+
+    def _chat_id(self, update: Update) -> str:
+        if update.effective_chat:
+            return str(update.effective_chat.id)
+        return self.settings.primary_chat_id
+
+    def _resolve_target_or_active(
+        self, update: Update, query: str | None = None
+    ) -> SessionRecord | None:
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
+        if query:
+            return self.store.resolve_session(query)
+        active_id = self.store.get_active_session(self._user_id(update))
+        if active_id:
+            sess = self.store.get_session(active_id)
+            if sess and sess.is_live:
+                return sess
+        live = self.store.list_sessions(include_offline=False)
+        return live[0] if len(live) == 1 else None
+
+    def _enqueue_to_session(
+        self,
+        session: SessionRecord,
+        content: str,
+        *,
+        msg_type: str = "text",
+        attachments: list[dict[str, Any]] | None = None,
+        question_id: str | None = None,
+    ) -> str:
+        """Enqueue user instruction/reply into SQLite inbox for sub-second MCP wakeup."""
+        self.store.enqueue_message(
+            session.session_id,
+            content,
+            msg_type=msg_type,
+            attachments=attachments,
+            reply_to_question_id=question_id,
         )
+        return "queued_waiting" if session.status == "waiting" else "queued_busy"
 
-    await update.message.reply_text(text, parse_mode="Markdown")
+    # ------------------------------------------------------------------
+    # Dashboard Rendering
+    # ------------------------------------------------------------------
 
+    def _render_sessions_dashboard(
+        self, user_id: str
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
+        all_sessions = self.store.list_sessions(include_offline=True)
+        active_id = self.store.get_active_session(user_id)
 
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show session status"""
-    if not context.args:
-        await update.message.reply_text("用法: /status <session_id>")
-        return
+        live_sessions = [s for s in all_sessions if s.is_live]
+        offline_sessions = [s for s in all_sessions if not s.is_live]
 
-    session_id = context.args[0]
-    session = registry.get(session_id)
+        if not all_sessions:
+            text = (
+                "📭 <b>当前没有在线 MCP 会话</b>\n\n"
+                "请在官方客户端（Antigravity App/CLI、Claude Code App/CLI、Codex App/CLI）"
+                "中开启会话并让 AI 进入远程控制模式，即可自动接入此面板。\n\n"
+                "💡 点击下方查看各客户端安全启动指令（100% 官方 MCP 合规）。"
+            )
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("📖 安全启动指引", callback_data="dash:launch"),
+                        InlineKeyboardButton("🔄 刷新", callback_data="dash:refresh"),
+                    ]
+                ]
+            )
+            return text, kb
 
-    if not session:
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
+        lines: list[str] = [
+            f"🎛️ <b>多会话控制台</b> ({len(live_sessions)} 在线 / {len(offline_sessions)} 离线)\n"
+        ]
+        keyboard: list[list[InlineKeyboardButton]] = []
 
-    status_emoji = {
-        "running": "▶️ 运行中",
-        "waiting": "⏸️ 等待回复",
-        "idle": "⏹️ 空闲"
-    }.get(session.status, "❓ 未知")
+        for idx, sess in enumerate(live_sessions, 1):
+            st_icon, st_label = STATUS_LABELS.get(sess.status, ("❓", sess.status))
+            pinned = " 📌" if sess.session_id == active_id else ""
+            pending = self.store.count_pending(sess.session_id)
+            queue_str = f" · 📥{pending}" if pending else ""
+            proj_name = Path(sess.project_path).name if sess.project_path else "(未指定目录)"
 
-    status_text = f"""📊 会话状态
-━━━━━━━━━━━━━━━━
-🆔 ID: `{session.session_id}`
-📁 项目: `{session.project_path}`
-⏱️  状态: {status_emoji}
-🕐 最后活动: {format_time_ago(session.last_active)}
-"""
+            lines.append(
+                f"{idx}. {st_icon} <b>{escape_html(sess.short_name)}</b>{pinned} "
+                f"[{client_badge(sess.client_type)}]\n"
+                f"   🆔 <code>{escape_html(sess.session_id)}</code> · {st_label}{queue_str}\n"
+                f"   📁 <code>{escape_html(proj_name)}</code> · 🕐 {format_time_ago(sess.last_active)}"
+            )
+            if sess.current_task:
+                lines.append(f"   💬 <i>{escape_html(sess.current_task[:80])}</i>")
+            lines.append("")
 
-    if session.last_message:
-        status_text += f"💬 最后消息: {session.last_message[:100]}"
+            btn_prefix = "📌 " if sess.session_id == active_id else f"{client_icon(sess.client_type)} "
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        f"{btn_prefix}切换到 {sess.short_name}",
+                        callback_data=f"pin:{sess.session_id}",
+                    ),
+                    InlineKeyboardButton(
+                        "📊 详情",
+                        callback_data=f"info:{sess.session_id}",
+                    ),
+                ]
+            )
 
-    await update.message.reply_text(status_text, parse_mode="Markdown")
-
-
-async def cmd_to(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Send message to specific session (improved with session locking)"""
-    user_id = update.effective_user.id
-    
-    if not context.args:
-        await update.message.reply_text("用法: /to <session_id> [消息]")
-        return
-    
-    session_id = context.args[0]
-    
-    # Check if session exists
-    if not registry.exists(session_id):
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
-    
-    # If no message, set as active session
-    if len(context.args) == 1:
-        if user_id not in user_contexts:
-            user_contexts[user_id] = {}
-        
-        user_contexts[user_id]['active_session'] = session_id
-        
-        await update.message.reply_text(
-            f"📌 已切换到会话: `{session_id}`\n\n"
-            f"✅ 后续消息将自动发送到此会话\n"
-            f"💡 使用 `/keep off` 取消锁定",
-            parse_mode="Markdown"
-        )
-        return
-    
-    # Has message, send and set as active session
-    message = " ".join(context.args[1:])
-    
-    message_queue.push(session_id, message)
-    
-    # Also set as active session
-    if user_id not in user_contexts:
-        user_contexts[user_id] = {}
-    user_contexts[user_id]['active_session'] = session_id
-    
-    await update.message.reply_text(
-        f"✅ 消息已发送到 `{session_id}`\n\n"
-        f"💬 {message}\n\n"
-        f"📌 已锁定此会话，后续消息将自动发送到这里",
-        parse_mode="Markdown"
-    )
-
-
-async def cmd_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """View or download project file"""
-    if len(context.args) < 2:
-        await update.message.reply_text(
-            "用法: /file <session_id> <file_path> [download]\n\n"
-            "示例:\n"
-            "/file testtg src/main.py - 查看文件内容\n"
-            "/file testtg config.json download - 下载文件"
-        )
-        return
-
-    session_id = context.args[0]
-    file_path = context.args[1]
-    download_mode = len(context.args) > 2 and context.args[2] == "download"
-
-    session = registry.get(session_id)
-    if not session:
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
-
-    full_path = os.path.join(session.project_path, file_path)
-
-    if not os.path.exists(full_path):
-        await update.message.reply_text(f"❌ 文件不存在: `{file_path}`", parse_mode="Markdown")
-        return
-
-    # Check if it's a file (not directory)
-    if not os.path.isfile(full_path):
-        await update.message.reply_text(f"❌ 不是文件: `{file_path}`", parse_mode="Markdown")
-        return
-
-    # If download mode, always send as document
-    if download_mode:
-        try:
-            with open(full_path, 'rb') as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(file_path),
-                    caption=f"📄 {file_path}"
+        if offline_sessions:
+            lines.append(f"⚫ <b>离线会话 ({len(offline_sessions)})</b>:")
+            for sess in offline_sessions[:5]:
+                lines.append(
+                    f"   • <code>{escape_html(sess.short_name)}</code> ({format_time_ago(sess.last_active)})"
                 )
-        except Exception as e:
-            await update.message.reply_text(f"❌ 发送文件失败: {str(e)}")
-        return
+            if len(offline_sessions) > 5:
+                lines.append(f"   • ... 及其他 {len(offline_sessions) - 5} 个")
 
-    # Otherwise, try to display content
-    try:
-        with open(full_path, 'r', encoding='utf-8') as f:
-            content = f.read()
+        footer_row = [
+            InlineKeyboardButton("🔄 刷新", callback_data="dash:refresh"),
+            InlineKeyboardButton("📖 启动指引", callback_data="dash:launch"),
+        ]
+        if offline_sessions:
+            footer_row.append(InlineKeyboardButton("🧹 清理离线", callback_data="dash:prune"))
+        keyboard.append(footer_row)
 
-        # If file is too large, send as document
-        if len(content) > 4000:
-            with open(full_path, 'rb') as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(file_path),
-                    caption=f"📄 {file_path} (文件过大，作为附件发送)\n💡 提示: 可直接下载查看"
-                )
-        else:
-            # Detect language for syntax highlighting
-            ext = os.path.splitext(file_path)[1]
-            lang_map = {
-                ".py": "python", ".js": "javascript", ".ts": "typescript",
-                ".go": "go", ".rs": "rust", ".java": "java",
-                ".c": "c", ".cpp": "cpp", ".h": "c", ".hpp": "cpp",
-                ".sh": "bash", ".json": "json", ".yaml": "yaml", ".yml": "yaml",
-                ".xml": "xml", ".html": "html", ".css": "css", ".md": "markdown"
-            }
-            lang = lang_map.get(ext, "")
+        return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
-            # Truncate if still too long for Telegram
-            if len(content) > 3800:
-                content = content[:3800] + "\n\n... (已截断)"
+    def _render_session_detail(
+        self, sess: SessionRecord, user_id: str
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        st_icon, st_label = STATUS_LABELS.get(sess.status, ("❓", sess.status))
+        active_id = self.store.get_active_session(user_id)
+        pinned = "（📌 当前锁定）" if sess.session_id == active_id else ""
+        pending = self.store.count_pending(sess.session_id)
 
-            # Try to send with Markdown
-            try:
+        lines = [
+            f"📊 <b>会话详情</b> {pinned}",
+            "━━━━━━━━━━━━━━━━",
+            f"🆔 ID: <code>{escape_html(sess.session_id)}</code>",
+        ]
+        if sess.alias:
+            lines.append(f"🏷️ 别名: <code>{escape_html(sess.alias)}</code>")
+        lines.extend(
+            [
+                f"🤖 客户端: {client_badge(sess.client_type)}",
+                f"⏱️ 状态: {st_icon} {st_label}",
+                f"📁 目录: <code>{escape_html(sess.project_path or '(未设置)')}</code>",
+                f"📥 待处理队列: {pending}",
+                f"🕐 最后活跃: {format_time_ago(sess.last_active)}",
+            ]
+        )
+        if sess.pid:
+            lines.append(f"⚙️ PID: <code>{sess.pid}</code>")
+        if sess.current_task:
+            lines.append(f"\n📌 <b>当前任务</b>:\n{escape_html(sess.current_task[:200])}")
+        if sess.last_summary:
+            lines.append(f"\n💬 <b>最近汇报</b>:\n{escape_html(sess.last_summary[:280])}")
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📌 锁定此会话", callback_data=f"pin:{sess.session_id}"),
+                    InlineKeyboardButton("⏹️ 发送停止", callback_data=f"stop:{sess.session_id}"),
+                ],
+                [
+                    InlineKeyboardButton("🧹 清空队列", callback_data=f"clear:{sess.session_id}"),
+                    InlineKeyboardButton("🗑️ 关闭并移除", callback_data=f"close:{sess.session_id}"),
+                ],
+                [InlineKeyboardButton("◀️ 返回会话列表", callback_data="dash:refresh")],
+            ]
+        )
+        return "\n".join(lines), kb
+
+    @staticmethod
+    def _launch_guide_html() -> str:
+        return (
+            "📖 <b>官方客户端安全接入指南（100% 合规纯 MCP）</b>\n\n"
+            "为严格遵守 Google / Anthropic / OpenAI 服务条款、杜绝第三方 Wrapper 封号风险，"
+            "请在电脑或服务器终端/桌面端手动打开官方客户端会话：\n\n"
+            "⚡ <b>Antigravity CLI / App</b>:\n"
+            "• Desktop App：直接新开对话，输入 <code>进入 Telegram 远程控制模式</code>\n"
+            "• CLI：<code>TELEGRAM_SESSION=my-task agy --mode=auto</code>\n\n"
+            "🟣 <b>Claude Code CLI / App</b>:\n"
+            "• Desktop App / CLI：<code>TELEGRAM_SESSION=my-task claude</code>\n\n"
+            "🟢 <b>Codex CLI / App</b>:\n"
+            "• Desktop App / CLI：<code>TELEGRAM_SESSION=my-task codex</code>\n\n"
+            "💡 <b>外出前小技巧</b>：可预先在官方客户端中开 1–2 个待命会话并输入“进入远程控制模式”，"
+            "出门后即可随时在手机上用 /sessions 切换并派发新任务！"
+        )
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        help_text = (
+            "🤖 <b>Telegram MCP Server v2 — 纯 MCP 移动控制中心</b>\n"
+            "支持 Antigravity App/CLI · Claude Code App/CLI · Claude Desktop · Codex App/CLI\n"
+            "🛡️ <i>100% 官方 MCP 协议 · 不碰 OAuth · 零第三方 Wrapper 封号风险</i>\n\n"
+            "<b>🎛️ 多会话管理</b>\n"
+            "• /sessions (/s) — 交互式多会话面板（一键切换/详情/清理离线）\n"
+            "• /use &lt;id|别名|off&gt; — 锁定/取消锁定当前对话会话\n"
+            "• /to &lt;id|别名&gt; [消息] — 向指定会话发送指令并锁定\n"
+            "• /status [id] — 查看会话详情、队列与运行状态\n"
+            "• /rename [id] &lt;别名&gt; — 为会话设置简短别名\n"
+            "• /stop [id] — 向会话发送中断/停止指令\n"
+            "• /clear [id] — 清空该会话未读收件箱队列\n"
+            "• /close &lt;id&gt; — 发送退出指令并移除会话\n\n"
+            "<b>📁 工作区浏览</b>\n"
+            "• /ls [id] [子目录] — 浏览项目目录\n"
+            "• /file [id] &lt;路径&gt; [download] — 查看或下载项目文件\n"
+            "• /launch — 查看各官方客户端安全启动指引\n\n"
+            "<b>💡 高效交互技巧</b>\n"
+            "• <b>左滑回复</b>任意汇报/提问消息 → 精准投递到对应会话与对应问题\n"
+            "• <b>直接发文字/截图/文件</b> → 自动发往锁定会话或唯一活跃会话\n"
+            "• 会话 ID 支持<b>别名或前缀/后缀简写</b>（如 <code>/to 7f2c 继续</code>）"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🎛️ 会话面板", callback_data="dash:refresh"),
+                    InlineKeyboardButton("📖 安全启动指引", callback_data="dash:launch"),
+                ]
+            ]
+        )
+        await update.message.reply_text(help_text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def cmd_launch(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        await update.message.reply_text(self._launch_guide_html(), parse_mode=ParseMode.HTML)
+
+    async def cmd_sessions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        text, kb = self._render_sessions_dashboard(self._user_id(update))
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        query = context.args[0] if context.args else None
+        sess = self._resolve_target_or_active(update, query)
+        if not sess:
+            await update.message.reply_text(
+                "❌ 未找到指定或活跃会话。使用 /sessions 查看全部会话。"
+            )
+            return
+        text, kb = self._render_session_detail(sess, self._user_id(update))
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def cmd_use(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        uid = self._user_id(update)
+        if not context.args:
+            active_id = self.store.get_active_session(uid)
+            if active_id:
+                sess = self.store.get_session(active_id)
+                label = sess.display_name if sess else active_id
                 await update.message.reply_text(
-                    f"📄 `{file_path}`\n\n```{lang}\n{content}\n```",
-                    parse_mode="Markdown"
+                    f"📌 当前锁定会话: <code>{escape_html(label)}</code>\n"
+                    f"使用 <code>/use off</code> 取消锁定，或 /sessions 切换。",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                text, kb = self._render_sessions_dashboard(uid)
+                await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+
+        arg = context.args[0].strip()
+        if arg.lower() in {"off", "clear", "none", "cancel"}:
+            self.store.set_active_session(uid, None)
+            await update.message.reply_text("✅ 已取消会话锁定，后续消息将按智能路由发送。")
+            return
+
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
+        sess = self.store.resolve_session(arg)
+        if not sess:
+            await update.message.reply_text(
+                f"❌ 未找到会话 <code>{escape_html(arg)}</code>，请使用 /sessions 查看。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        self.store.set_active_session(uid, sess.session_id)
+        await update.message.reply_text(
+            f"📌 已切换到会话: <b>{escape_html(sess.display_name)}</b>\n"
+            f"🤖 {client_badge(sess.client_type)}\n"
+            f"📁 <code>{escape_html(sess.project_path or '(未设置)')}</code>\n\n"
+            f"现在直接发送消息、截图或文件都会自动发往此会话。",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_to(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text("用法: /to <session_id|别名> [消息]")
+            return
+
+        uid = self._user_id(update)
+        target_query = context.args[0]
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
+        sess = self.store.resolve_session(target_query)
+        if not sess:
+            await update.message.reply_text(
+                f"❌ 未找到会话 <code>{escape_html(target_query)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        self.store.set_active_session(uid, sess.session_id)
+        if len(context.args) == 1:
+            await update.message.reply_text(
+                f"📌 已切换到会话 <b>{escape_html(sess.display_name)}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        message = " ".join(context.args[1:])
+        mode = self._enqueue_to_session(sess, message)
+        note = (
+            "⚡ 会话正在等待，将在 1 秒内立即响应"
+            if mode == "queued_waiting"
+            else "📥 已加入收件箱，会话空闲或检查收件箱时将立即读取"
+        )
+        await update.message.reply_text(
+            f"✅ 已发送到 <b>{escape_html(sess.short_name)}</b>\n"
+            f"💬 {escape_html(message[:300])}\n"
+            f"<i>{note}</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_rename(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text("用法: /rename [session_id] <新别名>")
+            return
+
+        if len(context.args) == 1:
+            sess = self._resolve_target_or_active(update)
+            new_alias = context.args[0]
+        else:
+            sess = self.store.resolve_session(context.args[0])
+            new_alias = context.args[1]
+
+        if not sess:
+            await update.message.reply_text("❌ 未找到目标会话。")
+            return
+
+        ok, msg = self.store.set_alias(sess.session_id, new_alias)
+        if ok:
+            await update.message.reply_text(
+                f"🏷️ 已将 <code>{escape_html(sess.session_id)}</code> 重命名为 <b>{escape_html(msg)}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await update.message.reply_text(
+                f"❌ 重命名失败: {escape_html(msg)}", parse_mode=ParseMode.HTML
+            )
+
+    async def cmd_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        query = context.args[0] if context.args else None
+        sess = self._resolve_target_or_active(update, query)
+        if not sess:
+            await update.message.reply_text("❌ 未找到目标会话。用法: /stop [session_id]")
+            return
+
+        self.store.enqueue_message(
+            sess.session_id,
+            "请立即停止当前任务并向我汇报当前状态。",
+            msg_type="system",
+        )
+        await update.message.reply_text(
+            f"⏹️ 已向 <b>{escape_html(sess.short_name)}</b> 投递停止指令。",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        query = context.args[0] if context.args else None
+        sess = self._resolve_target_or_active(update, query)
+        if not sess:
+            await update.message.reply_text("❌ 未找到目标会话。用法: /clear [session_id]")
+            return
+        cleared = self.store.clear_inbox(sess.session_id)
+        await update.message.reply_text(
+            f"🧹 已清空 <b>{escape_html(sess.short_name)}</b> 的 {cleared} 条未读排队消息。",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text("用法: /close <session_id|别名>")
+            return
+        sess = self.store.resolve_session(context.args[0])
+        if not sess:
+            await update.message.reply_text(
+                f"❌ 未找到会话 <code>{escape_html(context.args[0])}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if sess.is_live:
+            self.store.enqueue_message(sess.session_id, "exit", msg_type="system")
+        self.store.delete_session(sess.session_id)
+        await update.message.reply_text(
+            f"🗑️ 已发送退出信号并移除会话 <code>{escape_html(sess.display_name)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        self.store.set_pending_message(self._user_id(update), None)
+        await update.message.reply_text("✅ 已取消当前待选操作。")
+
+    async def cmd_ls(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        args = context.args or []
+        sess: SessionRecord | None = None
+        subpath = "."
+
+        if len(args) == 0:
+            sess = self._resolve_target_or_active(update)
+        elif len(args) == 1:
+            candidate = self.store.resolve_session(args[0])
+            if candidate:
+                sess = candidate
+            else:
+                sess = self._resolve_target_or_active(update)
+                subpath = args[0]
+        else:
+            sess = self.store.resolve_session(args[0])
+            subpath = args[1]
+
+        if not sess or not sess.project_path:
+            await update.message.reply_text(
+                "❌ 未找到会话或会话未设置工作目录。用法: /ls [session_id] [目录]"
+            )
+            return
+
+        target = resolve_safe_workspace_path(sess.project_path, subpath)
+        if not target:
+            await update.message.reply_text("🚫 禁止访问项目目录之外的路径。")
+            return
+        if not target.exists() or not target.is_dir():
+            await update.message.reply_text(
+                f"❌ 目录不存在: <code>{escape_html(subpath)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        visible = [
+            e for e in entries if e.name not in {".git", "__pycache__", "node_modules", ".venv"}
+        ][:60]
+        lines = [f"📂 <b>[{escape_html(sess.short_name)}]</b> <code>{escape_html(subpath)}</code>\n"]
+        for entry in visible:
+            icon = "📁" if entry.is_dir() else "📄"
+            lines.append(f"{icon} <code>{escape_html(entry.name)}</code>")
+        if len(entries) > len(visible):
+            lines.append(f"\n<i>... 共 {len(entries)} 项（已隐藏常见忽略目录或截断）</i>")
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    async def cmd_file(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        args = context.args or []
+        if not args:
+            await update.message.reply_text(
+                "用法:\n"
+                "• <code>/file &lt;相对路径&gt; [download]</code>（使用当前锁定会话）\n"
+                "• <code>/file &lt;session_id&gt; &lt;相对路径&gt; [download]</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        download_mode = args[-1].lower() == "download"
+        core_args = args[:-1] if download_mode else args
+
+        sess: SessionRecord | None = None
+        rel_path = ""
+        if len(core_args) == 1:
+            sess = self._resolve_target_or_active(update)
+            rel_path = core_args[0]
+        elif len(core_args) >= 2:
+            sess = self.store.resolve_session(core_args[0])
+            rel_path = core_args[1]
+        else:
+            await update.message.reply_text("❌ 请提供文件路径。")
+            return
+
+        if not sess or not sess.project_path:
+            await update.message.reply_text("❌ 未找到会话或会话未设置工作目录。")
+            return
+
+        full_path = resolve_safe_workspace_path(sess.project_path, rel_path)
+        if not full_path:
+            await update.message.reply_text("🚫 安全限制：禁止访问项目目录之外的文件。")
+            return
+        if not full_path.exists() or not full_path.is_file():
+            await update.message.reply_text(
+                f"❌ 文件不存在: <code>{escape_html(rel_path)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if download_mode or full_path.stat().st_size > 3600:
+            try:
+                with open(full_path, "rb") as fh:
+                    await update.message.reply_document(
+                        document=fh,
+                        filename=full_path.name,
+                        caption=f"📄 [{sess.short_name}] {rel_path}",
+                    )
+            except Exception as exc:
+                await update.message.reply_text(f"❌ 发送文件失败: {exc}")
+            return
+
+        try:
+            content = full_path.read_text(encoding="utf-8")
+            msg = (
+                f"📄 <b>[{escape_html(sess.short_name)}]</b> <code>{escape_html(rel_path)}</code>\n"
+                f"<pre><code>{escape_html(content)}</code></pre>"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        except UnicodeDecodeError:
+            with open(full_path, "rb") as fh:
+                await update.message.reply_document(
+                    document=fh,
+                    filename=full_path.name,
+                    caption=f"📄 [{sess.short_name}] {rel_path} (二进制文件)",
+                )
+
+    # ------------------------------------------------------------------
+    # Message, Photo & Document Handlers (Precision Routing)
+    # ------------------------------------------------------------------
+
+    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or not update.message:
+            return
+        text = (update.message.text or "").strip()
+        if not text:
+            return
+        await self._route_user_payload(update, content=text, msg_type="text")
+
+    async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or not update.message or not update.message.photo:
+            return
+        photo = update.message.photo[-1]
+        caption = update.message.caption or "用户发送了一张图片，请结合上下文查看。"
+        uploads_dir = get_uploads_dir()
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        local_path = uploads_dir / f"photo_{int(time.time())}_{photo.file_unique_id}.jpg"
+        try:
+            tg_file = await context.bot.get_file(photo.file_id)
+            await tg_file.download_to_drive(str(local_path))
+        except Exception as exc:
+            await update.message.reply_text(f"❌ 下载图片失败: {exc}")
+            return
+
+        content = f"[图片附件] {caption}\n本地路径: {local_path}"
+        attachments = [{"type": "photo", "path": str(local_path), "caption": caption}]
+        await self._route_user_payload(
+            update, content=content, msg_type="photo", attachments=attachments
+        )
+
+    async def handle_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or not update.message or not update.message.document:
+            return
+        doc = update.message.document
+        caption = update.message.caption or f"用户发送了文件 {doc.file_name or 'attachment'}"
+        uploads_dir = get_uploads_dir()
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(doc.file_name or f"doc_{doc.file_unique_id}").name
+        local_path = uploads_dir / f"{int(time.time())}_{safe_name}"
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            await tg_file.download_to_drive(str(local_path))
+        except Exception as exc:
+            await update.message.reply_text(f"❌ 下载文件失败: {exc}")
+            return
+
+        content = f"[文件附件: {safe_name}] {caption}\n本地路径: {local_path}"
+        attachments = [{"type": "document", "path": str(local_path), "filename": safe_name}]
+        await self._route_user_payload(
+            update, content=content, msg_type="file", attachments=attachments
+        )
+
+    async def _route_user_payload(
+        self,
+        update: Update,
+        *,
+        content: str,
+        msg_type: str = "text",
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
+        uid = self._user_id(update)
+        chat_id = self._chat_id(update)
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
+
+        # Priority 1: Swipe-reply to any bot message -> exact session + question_id
+        if update.message and update.message.reply_to_message:
+            replied_mid = update.message.reply_to_message.message_id
+            route = self.store.lookup_message_route(replied_mid, chat_id)
+            if route:
+                sess = self.store.get_session(route.session_id)
+                if sess and sess.is_live:
+                    mode = self._enqueue_to_session(
+                        sess,
+                        content,
+                        msg_type=msg_type,
+                        attachments=attachments,
+                        question_id=route.question_id,
+                    )
+                    try:
+                        await update.message.set_reaction("👍")
+                    except Exception:
+                        pass
+                    if mode == "queued_busy":
+                        await update.message.reply_text(
+                            f"📥 已回复给 <b>{escape_html(sess.short_name)}</b>（当前运行中，已排队）",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    return
+
+        # Priority 2: Pinned active session
+        active_id = self.store.get_active_session(uid)
+        if active_id:
+            sess = self.store.get_session(active_id)
+            if sess and sess.is_live:
+                mode = self._enqueue_to_session(
+                    sess, content, msg_type=msg_type, attachments=attachments
+                )
+                await self._ack_delivery(update, sess, mode)
+                return
+            self.store.set_active_session(uid, None)
+
+        # Priority 3: Single waiting session or single live session
+        live = self.store.list_sessions(include_offline=False)
+        if not live:
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📖 查看安全启动指引", callback_data="dash:launch")]]
+            )
+            await update.message.reply_text(
+                "📭 当前没有在线会话。\n请在 Antigravity / Claude Code / Codex 官方客户端中启动会话后再发指令。",
+                reply_markup=kb,
+            )
+            return
+
+        waiting = [s for s in live if s.status == "waiting"]
+        if len(waiting) == 1:
+            mode = self._enqueue_to_session(
+                waiting[0], content, msg_type=msg_type, attachments=attachments
+            )
+            await self._ack_delivery(update, waiting[0], mode)
+            return
+
+        if len(live) == 1:
+            mode = self._enqueue_to_session(
+                live[0], content, msg_type=msg_type, attachments=attachments
+            )
+            await self._ack_delivery(update, live[0], mode)
+            return
+
+        # Priority 4: Multiple live sessions -> interactive picker buttons
+        self.store.set_pending_message(
+            uid, {"content": content, "msg_type": msg_type, "attachments": attachments or []}
+        )
+        keyboard: list[list[InlineKeyboardButton]] = []
+        for sess in live:
+            st_icon, _ = STATUS_LABELS.get(sess.status, ("❓", ""))
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        f"{st_icon} {client_icon(sess.client_type)} {sess.short_name}",
+                        callback_data=f"send:{sess.session_id}",
+                    ),
+                    InlineKeyboardButton(
+                        "📌 发送并锁定",
+                        callback_data=f"sendpin:{sess.session_id}",
+                    ),
+                ]
+            )
+        keyboard.append([InlineKeyboardButton("❌ 取消", callback_data="send:cancel")])
+        preview = content[:120] + ("..." if len(content) > 120 else "")
+        await update.message.reply_text(
+            f"📨 <b>请选择目标会话</b>\n\n💬 {escape_html(preview)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+
+    async def _ack_delivery(self, update: Update, sess: SessionRecord, mode: str) -> None:
+        if mode == "queued_waiting":
+            try:
+                await update.message.set_reaction("👍")
+                return
+            except Exception:
+                pass
+        note = "⚡ 已送达" if mode == "queued_waiting" else "📥 已加入收件箱队列"
+        await update.message.reply_text(
+            f"{note} → <b>{escape_html(sess.short_name)}</b>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    # ------------------------------------------------------------------
+    # Callback Query Handler
+    # ------------------------------------------------------------------
+
+    async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or not update.callback_query:
+            return
+        query = update.callback_query
+        uid = self._user_id(update)
+        data = query.data or ""
+
+        # Dynamic Action & Question Option Button callbacks (handles its own query.answer)
+        if data.startswith("act:") or data.startswith("exec:"):
+            action_id = data.split(":", 1)[1]
+            await self._handle_action_button(query, action_id)
+            return
+
+        await query.answer()
+
+        if data == "dash:refresh":
+            text, kb = self._render_sessions_dashboard(uid)
+            try:
+                await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+            return
+
+        if data == "dash:launch":
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("◀️ 返回会话列表", callback_data="dash:refresh")]]
+            )
+            await query.edit_message_text(
+                self._launch_guide_html(), parse_mode=ParseMode.HTML, reply_markup=kb
+            )
+            return
+
+        if data == "dash:prune":
+            removed = self.store.prune_offline()
+            text, kb = self._render_sessions_dashboard(uid)
+            await query.edit_message_text(
+                f"🧹 已清理 {removed} 个离线会话\n\n{text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        if data.startswith("pin:"):
+            sid = data.split(":", 1)[1]
+            sess = self.store.get_session(sid)
+            if not sess:
+                await query.edit_message_text("❌ 会话已不存在。")
+                return
+            self.store.set_active_session(uid, sid)
+            text, kb = self._render_sessions_dashboard(uid)
+            try:
+                await query.edit_message_text(
+                    f"📌 已锁定会话 <b>{escape_html(sess.short_name)}</b>\n\n{text}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
                 )
             except Exception:
-                # Fallback: send as plain text if Markdown fails
-                await update.message.reply_text(
-                    f"📄 {file_path}\n\n{content}"
-                )
+                pass
+            return
 
-    except UnicodeDecodeError:
-        # Binary file, send as document
-        try:
-            with open(full_path, 'rb') as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(file_path),
-                    caption=f"📄 {file_path} (二进制文件)"
-                )
-        except Exception as e:
-            await update.message.reply_text(f"❌ 发送文件失败: {str(e)}")
-    except Exception as e:
-        await update.message.reply_text(f"❌ 读取文件失败: {str(e)}")
+        if data.startswith("info:"):
+            sid = data.split(":", 1)[1]
+            sess = self.store.get_session(sid)
+            if not sess:
+                await query.edit_message_text("❌ 会话已不存在。")
+                return
+            text, kb = self._render_session_detail(sess, uid)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
 
+        if data.startswith("stop:"):
+            sid = data.split(":", 1)[1]
+            self.store.enqueue_message(
+                sid, "请立即停止当前任务并向我汇报当前状态。", msg_type="system"
+            )
+            await query.edit_message_text(
+                f"⏹️ 已向 <code>{escape_html(sid)}</code> 投递停止指令。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle photo messages"""
-    # Get largest photo
-    photo = update.message.photo[-1]
-    caption = update.message.caption or "用户发送了一张图片"
+        if data.startswith("clear:"):
+            sid = data.split(":", 1)[1]
+            cleared = self.store.clear_inbox(sid)
+            await query.edit_message_text(
+                f"🧹 已清空 <code>{escape_html(sid)}</code> 的 {cleared} 条排队消息。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
-    # Download photo
-    try:
-        file = await context.bot.get_file(photo.file_id)
-        file_path = f"/tmp/telegram_photo_{photo.file_id}.jpg"
-        await file.download_to_drive(file_path)
+        if data.startswith("close:"):
+            sid = data.split(":", 1)[1]
+            sess = self.store.get_session(sid)
+            if sess and sess.is_live:
+                self.store.enqueue_message(sid, "exit", msg_type="system")
+            self.store.delete_session(sid)
+            text, kb = self._render_sessions_dashboard(uid)
+            await query.edit_message_text(
+                f"🗑️ 已关闭会话 <code>{escape_html(sid)}</code>\n\n{text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
 
-        # Format message with image info
-        photo_message = f"[图片] {caption}\n文件路径: {file_path}"
+        if data == "send:cancel":
+            self.store.set_pending_message(uid, None)
+            await query.edit_message_text("❌ 已取消发送。")
+            return
 
-        # Check if this is a reply to a message (priority)
-        if update.message.reply_to_message:
-            replied_text = update.message.reply_to_message.text or update.message.reply_to_message.caption or ""
-
-            import re
-            session_id = None
-
-            # Try to extract session_id
-            match = re.search(r'`([a-zA-Z0-9_-]+)`', replied_text)
-            if match and registry.exists(match.group(1)):
-                session_id = match.group(1)
-
-            if not session_id:
-                all_sessions = registry.list_all()
-                for sid in all_sessions.keys():
-                    if sid in replied_text:
-                        session_id = sid
-                        break
-
-            if session_id:
-                message_queue.push(session_id, photo_message)
-                try:
-                    await update.message.set_reaction("👍")
-                except:
-                    pass
+        if data.startswith("send:") or data.startswith("sendpin:"):
+            pin_after = data.startswith("sendpin:")
+            sid = data.split(":", 1)[1]
+            pending = self.store.get_pending_message(uid)
+            if not pending:
+                await query.edit_message_text("❌ 待发送消息已过期，请重新发送。")
+                return
+            sess = self.store.get_session(sid)
+            if not sess or not sess.is_live:
+                await query.edit_message_text("❌ 目标会话已离线或不存在。")
                 return
 
-        # No reply, or couldn't extract session - find waiting sessions
-        waiting_sessions = registry.list_waiting()
-
-        if len(waiting_sessions) == 0:
-            await update.message.reply_text("没有会话在等待。图片已保存到:\n" + file_path)
-        elif len(waiting_sessions) == 1:
-            session_id = list(waiting_sessions.keys())[0]
-            message_queue.push(session_id, photo_message)
-            try:
-                await update.message.set_reaction("👍")
-            except:
-                pass
-        else:
-            # Store photo data first
-            import json
-            import hashlib
-
-            # Use hash to create short ID
-            photo_id = hashlib.md5(photo.file_id.encode()).hexdigest()[:8]
-
-            photo_data = {
-                'file_path': file_path,
-                'caption': caption,
-                'message': photo_message
-            }
-            with open(f"/tmp/photo_{photo_id}.json", 'w') as f:
-                json.dump(photo_data, f)
-
-            # Create buttons with short callback_data
-            keyboard = []
-            for sid in waiting_sessions.keys():
-                keyboard.append([
-                    InlineKeyboardButton(
-                        f"📤 发送到 {sid}",
-                        callback_data=f"photo_{photo_id}_{sid}"  # Short format: photo_HASH_SESSION
-                    )
-                ])
-
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text(
-                f"多个会话在等待，请选择：\n\n📷 {caption}",
-                reply_markup=reply_markup
+            if pin_after:
+                self.store.set_active_session(uid, sid)
+            self.store.set_pending_message(uid, None)
+            self._enqueue_to_session(
+                sess,
+                pending["content"],
+                msg_type=pending.get("msg_type", "text"),
+                attachments=pending.get("attachments"),
+            )
+            pin_note = "\n📌 已锁定此会话" if pin_after else ""
+            await query.edit_message_text(
+                f"✅ 已送达 → <b>{escape_html(sess.short_name)}</b>{pin_note}\n\n"
+                f"💬 {escape_html(pending['content'][:300])}",
+                parse_mode=ParseMode.HTML,
             )
 
-    except Exception as e:
-        await update.message.reply_text(f"❌ 处理图片失败: {str(e)}")
+    async def _handle_action_button(self, query: Any, action_id: str) -> None:
+        action, err = self.store.consume_action(action_id)
+        if err == "not_found":
+            await query.answer("操作不存在或已清理", show_alert=True)
+            return
+        if err == "expired":
+            await query.answer("此操作按钮已过期", show_alert=True)
+            return
+        if err == "already_executed":
+            await query.answer("该按钮已执行过", show_alert=False)
+            return
+        assert action is not None
+        await query.answer(f"已选择: {action.label[:40]}")
 
+        sess = self.store.get_session(action.session_id)
+        if not sess or not sess.is_live:
+            await query.edit_message_text(
+                f"❌ 目标会话 <code>{escape_html(action.session_id)}</code> 已离线。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle non-command messages with smart routing"""
-    user_id = update.effective_user.id
-    message_text = update.message.text
-    
-    # Check if user has active session context
-    if user_id in user_contexts and 'active_session' in user_contexts[user_id]:
-        # Has active session, send directly
-        session_id = user_contexts[user_id]['active_session']
-        await send_to_session(update, session_id, message_text)
-        return
-    
-    # No active session, check how many sessions exist
-    sessions = registry.list_all()
-    
-    if not sessions:
-        await update.message.reply_text(
-            "❌ 没有活跃会话\n\n"
-            "请先在 AI 编程工具中启动会话，或使用命令：\n"
-            "• `/sessions` - 查看会话\n"
-            "• `/help` - 查看帮助"
+        self._enqueue_to_session(
+            sess,
+            action.command,
+            msg_type=action.action_type,
+            question_id=action.question_id,
         )
-        return
-    
-    if len(sessions) == 1:
-        # Only one session, send directly
-        session_id = list(sessions.keys())[0]
-        await send_to_session(update, session_id, message_text)
-        return
-    
-    # Multiple sessions, show selection buttons
-    pending_messages[user_id] = message_text
-    
-    keyboard = []
-    for sid, session in sessions.items():
-        status_emoji = {
-            "running": "▶️",
-            "waiting": "⏸️",
-            "idle": "⏹️"
-        }.get(session.status, "❓")
-        
-        button_text = f"{status_emoji} {sid}"
-        keyboard.append([InlineKeyboardButton(
-            button_text,
-            callback_data=f"send_to:{sid}"
-        )])
-    
-    # Add cancel button
-    keyboard.append([InlineKeyboardButton("❌ 取消", callback_data="cancel")])
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    # Truncate message for display
-    display_message = message_text[:100] + "..." if len(message_text) > 100 else message_text
-    
-    await update.message.reply_text(
-        f"📨 你的消息：\n\n{display_message}\n\n"
-        f"请选择要发送到的会话：",
-        reply_markup=reply_markup
-    )
 
-
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle button callbacks"""
-    query = update.callback_query
-    await query.answer()
-    
-    user_id = update.effective_user.id
-    data = query.data
-    
-    if data == "cancel":
-        await query.edit_message_text("❌ 已取消")
-        pending_messages.pop(user_id, None)
-        return
-    
-    if data.startswith("send_to:"):
-        session_id = data.split(":", 1)[1]
-        message_text = pending_messages.get(user_id)
-        
-        if not message_text:
-            await query.edit_message_text("❌ 消息已过期，请重新发送")
-            return
-        
-        # Send message
-        if not registry.exists(session_id):
-            await query.edit_message_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-            return
-        
-        message_queue.push(session_id, message_text)
-        await query.edit_message_text(
-            f"✅ 消息已发送到 `{session_id}`\n\n"
-            f"💬 {message_text}",
-            parse_mode="Markdown"
+        original_text = query.message.text if query.message else ""
+        preserved = escape_html(original_text[:3400]) if original_text else ""
+        suffix = (
+            f"\n\n━━━━━━━━━━━━\n"
+            f"✅ <b>已选择</b>: {escape_html(action.label)}\n"
+            f"📤 指令已发往 <code>{escape_html(sess.short_name)}</code>"
         )
-        
-        pending_messages.pop(user_id, None)
-        return
-    
-    if data.startswith("exec:"):
-        # Handle action button clicks
-        action_id = data.split(":", 1)[1]
-        await handle_action_execution(query, action_id)
-        return
+        try:
+            await query.edit_message_text(preserved + suffix, parse_mode=ParseMode.HTML)
+        except Exception:
+            await query.edit_message_text(
+                f"✅ 已执行: {escape_html(action.label)} → <code>{escape_html(sess.short_name)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
 
+    # ------------------------------------------------------------------
+    # Application Builder
+    # ------------------------------------------------------------------
 
-async def handle_action_execution(query, action_id: str):
-    """Handle execution of action buttons"""
-    try:
-        import json
-        from pathlib import Path
-        
-        # Load actions from file
-        actions_file = Path.home() / ".telegram-mcp-actions.json"
-        
-        if not actions_file.exists():
-            await query.edit_message_text("❌ 操作已过期")
-            return
-        
-        with open(actions_file, 'r') as f:
-            actions = json.load(f)
-        
-        if action_id not in actions:
-            await query.edit_message_text("❌ 操作已过期")
-            return
-        
-        action_data = actions[action_id]
-        session_id = action_data["session_id"]
-        command = action_data["command"]
-        
-        # Check if session still exists
-        if not registry.exists(session_id):
-            await query.edit_message_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-            return
-        
-        # Send command to session
-        message_queue.push(session_id, command)
-        
-        # Update message to show execution
-        await query.edit_message_text(
-            f"✅ 已执行操作\n\n"
-            f"📤 发送到: `{session_id}`\n"
-            f"💬 指令: {command}",
-            parse_mode="Markdown"
-        )
-        
-        # Remove executed action
-        actions.pop(action_id, None)
-        with open(actions_file, 'w') as f:
-            json.dump(actions, f, indent=2)
-            
-    except Exception as e:
-        logger.error(f"Failed to execute action {action_id}: {e}")
-        await query.edit_message_text(f"❌ 执行失败: {str(e)}")
+    def build_application(self) -> Application:
+        app = Application.builder().token(self.settings.bot_token).build()
 
+        app.add_handler(CommandHandler("start", self.cmd_help))
+        app.add_handler(CommandHandler("help", self.cmd_help))
+        app.add_handler(CommandHandler("launch", self.cmd_launch))
+        app.add_handler(CommandHandler(["sessions", "s"], self.cmd_sessions))
+        app.add_handler(CommandHandler("status", self.cmd_status))
+        app.add_handler(CommandHandler(["use", "switch", "keep"], self.cmd_use))
+        app.add_handler(CommandHandler("to", self.cmd_to))
+        app.add_handler(CommandHandler("cancel", self.cmd_cancel))
+        app.add_handler(CommandHandler("rename", self.cmd_rename))
+        app.add_handler(CommandHandler("stop", self.cmd_stop))
+        app.add_handler(CommandHandler("clear", self.cmd_clear))
+        app.add_handler(CommandHandler(["close", "delete"], self.cmd_close))
+        app.add_handler(CommandHandler("ls", self.cmd_ls))
+        app.add_handler(CommandHandler("file", self.cmd_file))
 
-async def send_to_session(update: Update, session_id: str, message: str):
-    """Send message to session"""
-    if not registry.exists(session_id):
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
-    
-    message_queue.push(session_id, message)
-    await update.message.reply_text(
-        f"✅ 消息已发送到 `{session_id}`\n\n"
-        f"💬 {message}",
-        parse_mode="Markdown"
-    )
+        app.add_handler(CallbackQueryHandler(self.handle_callback))
+        app.add_handler(MessageHandler(filters.PHOTO, self.handle_photo))
+        app.add_handler(MessageHandler(filters.Document.ALL, self.handle_document))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
 
+        return app
 
-async def handle_plain_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle plain text messages (auto-route to waiting sessions)"""
-    message = update.message.text
+    async def register_bot_commands(self, app: Application) -> None:
+        commands = [
+            BotCommand("sessions", "查看并切换活跃会话面板"),
+            BotCommand("use", "锁定/切换当前对话会话"),
+            BotCommand("to", "向指定会话发送指令"),
+            BotCommand("status", "查看会话详情与队列状态"),
+            BotCommand("stop", "向会话发送停止指令"),
+            BotCommand("clear", "清空会话未读队列"),
+            BotCommand("rename", "给会话起个简短别名"),
+            BotCommand("close", "关闭并移除会话"),
+            BotCommand("ls", "浏览当前会话工作目录"),
+            BotCommand("file", "查看或下载项目文件"),
+            BotCommand("launch", "官方客户端安全接入指引"),
+            BotCommand("help", "查看使用帮助"),
+        ]
+        try:
+            await app.bot.set_my_commands(commands)
+        except Exception as exc:
+            logger.debug("Failed to register Telegram command menu: %s", exc)
 
-    # Check if this is a reply to a previous message
-    if update.message.reply_to_message:
-        # Try to extract session_id from the replied message
-        replied_text = update.message.reply_to_message.text or update.message.reply_to_message.caption or ""
+    async def run_polling(self, stop_event: Any = None) -> None:
+        """Start Telegram Bot polling and run until cancelled or stop_event is set."""
+        import asyncio
 
-        # Extract session_id using multiple patterns
-        import re
-        session_id = None
-
-        # Pattern 1: [`session-id`]
-        match = re.search(r'\[`([a-zA-Z0-9_-]+)`\]', replied_text)
-        if match:
-            session_id = match.group(1)
-
-        # Pattern 2: [session-id]
-        if not session_id:
-            match = re.search(r'\[([a-zA-Z0-9_-]+)\]', replied_text)
-            if match:
-                session_id = match.group(1)
-
-        # Pattern 3: `session-id` (without brackets) - like: ✅ `test-new`
-        if not session_id:
-            match = re.search(r'`([a-zA-Z0-9_-]+)`', replied_text)
-            if match:
-                candidate = match.group(1)
-                if registry.exists(candidate):
-                    session_id = candidate
-
-        # Pattern 4: Search for any known session ID in the text
-        if not session_id:
-            all_sessions = registry.list_all()
-            for sid in all_sessions.keys():
-                if sid in replied_text:
-                    session_id = sid
-                    break
-
-        if session_id and registry.exists(session_id):
-            message_queue.push(session_id, message)
-            # Silent - user will see Claude's response
-            # Add a subtle reaction to confirm
+        app = self.build_application()
+        async with app:
+            await app.initialize()
+            await self.register_bot_commands(app)
+            await app.start()
+            await app.updater.start_polling(drop_pending_updates=False)
+            logger.info("Telegram Bot polling started")
             try:
-                await update.message.set_reaction("👍")
-            except:
-                pass  # Reaction might not be supported
-            return
-
-        # If we couldn't extract session_id, show available sessions
-        all_sessions = registry.list_all()
-        text = "⚠️ 无法识别回复的会话。\n\n"
-        if all_sessions:
-            text += "可用会话：\n"
-            for sid in all_sessions.keys():
-                text += f"  /to {sid} {message}\n"
-        else:
-            text += "当前没有活跃会话。"
-
-        await update.message.reply_text(text)
-        return
-
-    # Normal message routing (not a reply)
-    # Find sessions waiting for reply
-    waiting_sessions = registry.list_waiting()
-
-    if len(waiting_sessions) == 0:
-        await update.message.reply_text(
-            "没有会话在等待回复。\n"
-            "使用 /to <session_id> <消息> 向指定会话发送消息。"
-        )
-    elif len(waiting_sessions) == 1:
-        # Auto-route to the only waiting session
-        session_id = list(waiting_sessions.keys())[0]
-        message_queue.push(session_id, message)
-
-        # Silent confirmation - user will see Claude's response directly
-        # No need to confirm, reduces noise
-    else:
-        # Multiple sessions waiting, ask user to choose
-        text = "多个会话在等待回复，请选择：\n\n"
-        for sid in waiting_sessions.keys():
-            text += f"/to {sid} {message}\n"
-
-        await update.message.reply_text(text)
-
-
-async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle callback queries from inline keyboards"""
-    query = update.callback_query
-    await query.answer()
-
-    data = query.data
-
-    # Handle photo callback: photo_{photo_id}_{session_id}
-    if data.startswith("photo_"):
-        import json
-
-        parts = data.split("_")  # photo, photo_id, session_id
-        if len(parts) >= 3:
-            photo_id = parts[1]
-            session_id = parts[2]
-
-            # Load photo data
-            try:
-                with open(f"/tmp/photo_{photo_id}.json", 'r') as f:
-                    photo_data = json.load(f)
-
-                message_queue.push(session_id, photo_data['message'])
-
-                await query.edit_message_text(
-                    f"✅ 图片已发送到会话 `{session_id}`",
-                    parse_mode="Markdown"
-                )
-
-                # Clean up temp file
+                if stop_event is not None:
+                    await stop_event.wait()
+                else:
+                    while True:
+                        await asyncio.sleep(1.0)
+            finally:
+                logger.info("Stopping Telegram Bot polling...")
                 try:
-                    os.remove(f"/tmp/photo_{photo_id}.json")
-                except:
+                    await app.updater.stop()
+                except Exception:
                     pass
-
-            except Exception as e:
-                await query.edit_message_text(f"❌ 发送失败: {str(e)}")
-
-
-async def cmd_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Delete a session"""
-    if not context.args:
-        await update.message.reply_text("用法: /delete <session_id>")
-        return
-
-    session_id = context.args[0]
-    session = registry.get(session_id)
-
-    if not session:
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
-
-    # Try to send exit command
-    message_queue.push(session_id, "exit")
-    
-    await update.message.reply_text(
-        f"🗑️ 正在删除会话 `{session_id}`...\n\n"
-        f"已发送退出命令。\n"
-        f"- 如果 AI 助手正在运行，它会收到退出指令\n"
-        f"- 如果进程已关闭，会话将被清理\n\n"
-        f"会话将在 10 秒后从列表中移除。",
-        parse_mode="Markdown"
-    )
-    
-    # Wait a bit for the session to process exit
-    await asyncio.sleep(10)
-    
-    # Remove session from registry
-    if registry.exists(session_id):
-        registry.sessions.pop(session_id, None)
-        registry._save_to_file()
-        await update.message.reply_text(
-            f"✅ 会话 `{session_id}` 已删除",
-            parse_mode="Markdown"
-        )
-
-
-async def cmd_keep(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Keep sending messages to a specific session"""
-    user_id = update.effective_user.id
-    
-    if not context.args:
-        # Show current active session
-        if user_id in user_contexts and 'active_session' in user_contexts[user_id]:
-            session_id = user_contexts[user_id]['active_session']
-            await update.message.reply_text(
-                f"📌 当前活跃会话: `{session_id}`\n\n"
-                f"使用 `/keep off` 取消锁定\n"
-                f"使用 `/keep <session_id>` 切换会话",
-                parse_mode="Markdown"
-            )
-        else:
-            await update.message.reply_text(
-                "❌ 没有活跃会话\n\n"
-                "使用 `/keep <session_id>` 设置活跃会话"
-            )
-        return
-    
-    session_id = context.args[0]
-    
-    # Special command: cancel lock
-    if session_id.lower() in ['off', 'cancel', 'clear']:
-        if user_id in user_contexts:
-            user_contexts[user_id].pop('active_session', None)
-        await update.message.reply_text("✅ 已取消会话锁定")
-        return
-    
-    # Check if session exists
-    if not registry.exists(session_id):
-        await update.message.reply_text(f"❌ 会话 `{session_id}` 不存在", parse_mode="Markdown")
-        return
-    
-    # Set active session
-    if user_id not in user_contexts:
-        user_contexts[user_id] = {}
-    
-    user_contexts[user_id]['active_session'] = session_id
-    
-    await update.message.reply_text(
-        f"📌 已锁定会话: `{session_id}`\n\n"
-        f"✅ 后续消息将自动发送到此会话\n"
-        f"💡 使用 `/keep off` 取消锁定",
-        parse_mode="Markdown"
-    )
-
-
-async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show help message"""
-    help_text = """🤖 Telegram MCP Server 使用帮助
-
-📋 会话管理
-/sessions - 列出所有活跃会话
-/status <session_id> - 查看会话状态
-/delete <session_id> - 删除会话（发送退出命令）
-
-💬 消息发送
-/to <session_id> [消息] - 向指定会话发送消息（或锁定会话）
-/keep <session_id> - 锁定会话（后续消息自动发送）
-/keep off - 取消会话锁定
-直接发送消息 - 自动发送到锁定的会话或唯一等待的会话
-
-📄 文件操作
-/file <session_id> <file_path> - 查看文件内容（带语法高亮）
-/file <session_id> <file_path> download - 下载文件
-
-💬 自然语言请求（在无人值守模式下）
-"查看 src/main.py" - AI 会自动发送文件
-"发送 config.json 给我" - AI 会自动发送
-"展示刚才修改的代码" - AI 会智能发送代码段
-
-❓ 帮助
-/help - 显示此帮助信息
-
-💡 提示
-- 如果只有一个会话在等待回复，直接发送消息即可
-- 会话 ID 通常是项目目录名
-- 使用 TELEGRAM_SESSION 环境变量自定义会话名
-- 在无人值守模式下，AI 会智能判断何时发送代码/文件
-"""
-    await update.message.reply_text(help_text)
-
-
-def setup_bot(token: str) -> Application:
-    """Setup and configure bot"""
-    application = Application.builder().token(token).build()
-
-    # Add command handlers
-    application.add_handler(CommandHandler("sessions", cmd_sessions))
-    application.add_handler(CommandHandler("status", cmd_status))
-    application.add_handler(CommandHandler("to", cmd_to))
-    application.add_handler(CommandHandler("keep", cmd_keep))
-    application.add_handler(CommandHandler("file", cmd_file))
-    application.add_handler(CommandHandler("delete", cmd_delete))
-    application.add_handler(CommandHandler("help", cmd_help))
-    application.add_handler(CommandHandler("start", cmd_help))
-
-    # Add callback query handler (for inline keyboard buttons) - must be before other handlers
-    application.add_handler(CallbackQueryHandler(button_callback))
-
-    # Add photo handler
-    application.add_handler(
-        MessageHandler(filters.PHOTO, handle_photo)
-    )
-
-    # Add smart message handler (with session context and selection)
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
-    )
-
-    return application
+                try:
+                    await app.stop()
+                except Exception:
+                    pass
