@@ -137,8 +137,8 @@ class Settings:
     session_id: str | None = None
     client_hint: str | None = None
     max_wait: int = 604800  # 7 days upper cap
-    default_cli_wait: int = 3600  # 1 hour per chunk on CLI
-    default_app_wait: int = 180  # 3 min per chunk on coding Desktop Apps (Antigravity / Codex / Claude Code App)
+    default_cli_wait: int = 86400  # 24 hours persistent wait on CLI
+    default_app_wait: int = 86400  # 24 hours persistent wait on coding Desktop Apps (with 15s MCP progress keepalives)
     default_desktop_wait: int = 50  # Safe under 60s hard Claude Desktop MCP timeout
     wait_timeout_override: int | None = None
     local_poll_min: float = 0.5
@@ -219,10 +219,10 @@ def load_settings(config_path: Path | None = None) -> Settings:
         client_hint=(os.getenv("TELEGRAM_CLIENT") or "").strip() or None,
         max_wait=_parse_int(os.getenv("TELEGRAM_MAX_WAIT") or file_cfg.get("max_wait"), 604800),
         default_cli_wait=_parse_int(
-            os.getenv("TELEGRAM_CLI_WAIT") or file_cfg.get("cli_wait"), 3600
+            os.getenv("TELEGRAM_CLI_WAIT") or file_cfg.get("cli_wait"), 86400
         ),
         default_app_wait=_parse_int(
-            os.getenv("TELEGRAM_APP_WAIT") or file_cfg.get("app_wait"), 180
+            os.getenv("TELEGRAM_APP_WAIT") or file_cfg.get("app_wait"), 86400
         ),
         default_desktop_wait=_parse_int(
             os.getenv("TELEGRAM_DESKTOP_WAIT") or file_cfg.get("desktop_wait"), 50

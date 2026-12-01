@@ -45,12 +45,24 @@ def test_detect_client_type_and_wait_chunks():
     assert detect_client_type(base, "Codex Desktop App", parent_process="", cwd="/proj") == "codex-app"
     assert detect_client_type(Settings(client_hint="antigravity-app"), "unknown") == "antigravity-app"
 
-    # Wait chunk defaults by client surface
-    assert base.get_default_wait_seconds("antigravity-app") == 180
-    assert base.get_default_wait_seconds("codex-app") == 180
+    # Wait defaults by client surface (24h persistent wait on Coding Apps & CLIs, 50s on Claude Desktop)
+    assert base.get_default_wait_seconds("antigravity-app") == 86400
+    assert base.get_default_wait_seconds("codex-app") == 86400
     assert base.get_default_wait_seconds("claude-desktop") == 50
-    assert base.get_default_wait_seconds("antigravity-cli") == 3600
-    assert base.get_default_wait_seconds("claude-code") == 3600
+    assert base.get_default_wait_seconds("antigravity-cli") == 86400
+    assert base.get_default_wait_seconds("claude-code") == 86400
+
+    # Human-readable progress duration formatting
+    from telegram_mcp_server.server import _format_duration
+
+    assert _format_duration(0) == "0s"
+    assert _format_duration(45) == "45s"
+    assert _format_duration(180) == "3m"
+    assert _format_duration(195) == "3m 15s"
+    assert _format_duration(3600) == "1h"
+    assert _format_duration(3900) == "1h 05m"
+    assert _format_duration(86400) == "24h"
+    assert _format_duration(604800) == "7d"
 
 
 async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
@@ -114,7 +126,7 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     txt = _extract_text(res)
     assert "alpha (agy-alpha-01)" in txt
     assert "- session_id: agy-alpha-01" in txt
-    assert "recommended_wait_chunk_sec: 180" in txt  # Coding Desktop App 3-min chunk!
+    assert "recommended_wait_chunk_sec: 86400" in txt  # 24h persistent wait on Antigravity App!
     assert api.send_message.await_count == 1  # Single silent registration notice
 
     # Calling register_session again for the SAME workspace updates in place (no duplicate notice!)
@@ -223,9 +235,10 @@ async def test_real_stdio_mcp_single_session_across_multiple_tool_calls(tmp_path
     """End-to-end stdio regression test for mcp>=2.0 per-request ctx.session churn.
 
     Verifies that sequential tool calls over ONE real stdio connection (register ->
-    session_info -> check_inbox -> register again -> wait) stay bound to ONE single
-    session with `client_type='antigravity-app'` and preserved `project_path`, and
-    that inbound messages delivered to that session wake `telegram_wait` immediately.
+    session_info -> check_inbox -> wait) stay bound to ONE single session with
+    `client_type='antigravity-app'`, 24h persistent wait default (`86400`), and
+    preserved `project_path`, AND that restarting a new stdio server for the same
+    workspace resumes that exact same session ID without creating duplicates.
     """
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -266,14 +279,14 @@ async def test_real_stdio_mcp_single_session_across_multiple_tool_calls(tmp_path
             prompts = await session.list_prompts()
             assert [p.name for p in prompts.prompts] == ["tgbot"]
 
-            # Call 1: register workspace (announcement HTTP fails harmlessly against fake token, session persists)
+            # Call 1: register workspace
             r1 = await session.call_tool(
                 "telegram_register_session",
                 {"project_path": str(proj), "alias": "myws"},
             )
             t1 = _extract_text(r1)
             assert "client_type: antigravity-app" in t1
-            assert "recommended_wait_chunk_sec: 180" in t1
+            assert "recommended_wait_chunk_sec: 86400" in t1
 
             # Call 2: telegram_session_info (no project_path passed!)
             r2 = await session.call_tool("telegram_session_info", {"send_to_telegram": False})
@@ -294,7 +307,7 @@ async def test_real_stdio_mcp_single_session_across_multiple_tool_calls(tmp_path
             assert len(all_sessions) == 1
             assert all_sessions[0]["session_id"] == sid
 
-            # Call 5: enqueue reply via shared StateStore -> telegram_wait (without session_id!) wakes up!
+            # Call 5: enqueue reply via shared StateStore -> telegram_wait wakes up with pinned session_id!
             store = StateStore(tmp_path / "state.db")
             store.enqueue_message(sid, "查看项目结构")
             r5 = await session.call_tool(
@@ -303,6 +316,22 @@ async def test_real_stdio_mcp_single_session_across_multiple_tool_calls(tmp_path
             t5 = _extract_text(r5)
             assert "[TELEGRAM_INSTRUCTION]" in t5
             assert "查看项目结构" in t5
+            assert f"session_id='{sid}'" in t5
 
-            # Still strictly ONE session after 5 consecutive MCP tool calls!
+            assert len(store.list_sessions(include_offline=True)) == 1
+
+    # Simulate client reconnect / restart: a BRAND NEW stdio process for the same workspace
+    # MUST resume the exact same `sid` instead of minting a duplicate!
+    async with stdio_client(params) as (read2, write2):
+        async with ClientSession(
+            read2,
+            write2,
+            client_info=Implementation(name="antigravity", version="2.0.0"),
+        ) as session2:
+            await session2.initialize()
+            r_resumed = await session2.call_tool(
+                "telegram_register_session", {"project_path": str(proj)}
+            )
+            assert f"- session_id: {sid}" in _extract_text(r_resumed)
+            store = StateStore(tmp_path / "state.db")
             assert len(store.list_sessions(include_offline=True)) == 1

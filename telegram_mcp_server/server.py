@@ -275,6 +275,22 @@ def _local_poll_interval(elapsed: float, min_sec: float, max_sec: float) -> floa
     return max_sec
 
 
+def _format_duration(seconds: float) -> str:
+    """Format seconds into compact human-readable duration (e.g., 15s, 3m 20s, 24h)."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        mins, secs = divmod(total, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    if hours >= 24 and hours % 24 == 0 and mins == 0:
+        days = hours // 24
+        return f"{days}d" if days > 1 else "24h"
+    return f"{hours}h {mins:02d}m" if mins else f"{hours}h"
+
+
 class ServerRuntime:
     """Tracks per-connection MCP sessions, heartbeats, and Telegram API calls."""
 
@@ -431,7 +447,7 @@ class ServerRuntime:
             self._ensure_heartbeat_running()
             return sess
 
-        # 2. Create a genuinely new session
+        # 2. Check SQLite for a resumable session on this exact workspace (survives reconnects/restarts!)
         self.store.refresh_liveness(self.settings.stale_session_seconds)
         mcp_client_name, root_path = await self._inspect_mcp_context(ctx)
         parent_proc = _detect_parent_process_name()
@@ -445,18 +461,49 @@ class ServerRuntime:
         else:
             resolved_path = _default_cwd()
 
+        meta: dict[str, Any] = {}
+        if mcp_client_name:
+            meta["mcp_client_name"] = mcp_client_name
+        if parent_proc:
+            meta["parent_process"] = parent_proc[:200]
+
+        if (
+            resolved_path
+            and not _is_generic_path(resolved_path)
+            and not explicit_name.strip()
+            and not self.settings.session_id
+        ):
+            reusable = self.store.find_reusable_session_by_path(
+                resolved_path, client_type=client_type, current_pid=os.getpid()
+            )
+            if reusable is not None:
+                updates = {
+                    "pid": os.getpid(),
+                    "status": "running",
+                    "heartbeat_at": time.time(),
+                    "chat_id": self.settings.primary_chat_id or reusable.chat_id,
+                }
+                if current_task:
+                    updates["current_task"] = current_task[:200]
+                if meta:
+                    updates["metadata"] = meta
+                resumed = self.store.update_session(reusable.session_id, **updates) or reusable
+                if alias.strip():
+                    self.store.set_alias(resumed.session_id, alias.strip())
+                    resumed = self.store.get_session(resumed.session_id) or resumed
+                self._conn_sessions[conn_key] = resumed.session_id
+                self._owned_sessions.add(resumed.session_id)
+                self._path_sessions[resolved_path] = resumed.session_id
+                self._ensure_heartbeat_running()
+                return resumed
+
+        # 3. Create a genuinely new session
         if explicit_name.strip():
             new_sid = sanitize_slug(explicit_name, fallback="session", max_len=40)
         elif self.settings.session_id and self.settings.session_id not in self._owned_sessions:
             new_sid = self.settings.session_id
         else:
             new_sid = generate_session_id(_client_prefix(client_type), resolved_path)
-
-        meta: dict[str, Any] = {}
-        if mcp_client_name:
-            meta["mcp_client_name"] = mcp_client_name
-        if parent_proc:
-            meta["parent_process"] = parent_proc[:200]
 
         session = self.store.upsert_session(
             new_sid,
@@ -556,6 +603,17 @@ class ServerRuntime:
         start = time.time()
         last_progress = start
         last_heartbeat = start
+        total_label = _format_duration(timeout_seconds)
+
+        if ctx is not None:
+            try:
+                await ctx.report_progress(
+                    progress=0.0,
+                    total=float(timeout_seconds),
+                    message=f"Waiting for Telegram reply (0s / {total_label})...",
+                )
+            except Exception:
+                pass
 
         try:
             while True:
@@ -581,7 +639,7 @@ class ServerRuntime:
                         await ctx.report_progress(
                             progress=round(elapsed, 1),
                             total=float(timeout_seconds),
-                            message=f"Waiting for Telegram reply ({int(elapsed)}s / {int(timeout_seconds)}s)...",
+                            message=f"Waiting for Telegram reply ({_format_duration(elapsed)} / {total_label})...",
                         )
                     except Exception:
                         pass
@@ -599,7 +657,7 @@ class ServerRuntime:
             return None, time.time() - start, True
 
 
-def _format_received_message(msg: InboxMessage, mode: str) -> str:
+def _format_received_message(msg: InboxMessage, mode: str, *, session_id: str = "") -> str:
     """Format an inbound Telegram message clearly for the LLM."""
     text = msg.content.strip()
     att_block = ""
@@ -620,11 +678,13 @@ def _format_received_message(msg: InboxMessage, mode: str) -> str:
         )
 
     if mode == "unattended":
+        sid_arg = f", session_id='{session_id}'" if session_id else ""
         return (
             f"[TELEGRAM_INSTRUCTION]\n"
             f"{text}{att_block}\n\n"
             f"Execute this instruction. When done (or if you need a decision), "
-            f"report via `telegram_report` (or ask via `telegram_ask`) and call `telegram_wait(mode='unattended')` to continue the loop."
+            f"report via `telegram_report` (or ask via `telegram_ask`) and call "
+            f"`telegram_wait(mode='unattended'{sid_arg})` to continue the loop."
         )
 
     return f"[TELEGRAM_REPLY]\n{text}{att_block}"
@@ -914,7 +974,7 @@ def create_mcp_server(
                 f"`telegram_wait(mode='reply', session_id='{sess.session_id}', timeout_seconds={wait_sec})` "
                 f"to keep waiting WITHOUT re-sending the question."
             )
-        return _format_received_message(reply, mode="reply")
+        return _format_received_message(reply, mode="reply", session_id=sess.session_id)
 
     # ------------------------------------------------------------------
     # Tool 4: telegram_wait
@@ -923,10 +983,10 @@ def create_mcp_server(
         name="telegram_wait",
         title="Wait for Telegram Instruction or Reply",
         description=(
-            "Wait for the user's next instruction (in unattended remote-control mode) or reply from Telegram. "
-            "Drains any already-queued message immediately, wakes up within 0.5s of user input, emits MCP progress "
-            "keepalives, and returns `[WAIT_CHUNK_TIMEOUT]` cleanly on Desktop App windows so you can re-call "
-            "`telegram_wait` seamlessly without losing state."
+            "Wait for the user's next instruction (in unattended remote-control mode) or reply from Telegram "
+            "(defaults to 24h persistent wait on Antigravity/Claude Code/Codex with 15s MCP progress keepalives, "
+            "or 50s chunked wait on Claude Desktop). Drains any already-queued message immediately and wakes up "
+            "within 0.5s of user input."
         ),
         annotations=ToolAnnotations(
             read_only_hint=False,
@@ -997,12 +1057,12 @@ def create_mcp_server(
         if reply is None:
             return (
                 f"[WAIT_CHUNK_TIMEOUT]\n"
-                f"No Telegram message received within {int(elapsed)}s.\n"
+                f"No Telegram message received within {_format_duration(elapsed)}.\n"
                 f"To keep remote-control mode active seamlessly, immediately call "
                 f"`telegram_wait(mode='{mode}', session_id='{sess.session_id}', timeout_seconds={wait_sec})` "
                 f"without sending duplicate notifications."
             )
-        return _format_received_message(reply, mode=mode)
+        return _format_received_message(reply, mode=mode, session_id=sess.session_id)
 
     # ------------------------------------------------------------------
     # Tool 5: telegram_check_inbox

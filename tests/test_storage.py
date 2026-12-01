@@ -118,3 +118,46 @@ def test_liveness_and_prune_offline(tmp_path: Path):
     assert pruned == 1
     assert store.get_session("dead-mcp") is None
     assert store.get_session("live-mcp") is not None
+
+
+def test_find_reusable_session_by_path(tmp_path: Path):
+    store = StateStore(tmp_path / "state.db")
+    proj = str((tmp_path / "videos").resolve())
+
+    # Dead/offline session for same workspace + client_type IS reusable by a new PID
+    store.upsert_session(
+        "agy-app-videos-1111",
+        client_type="antigravity-app",
+        project_path=proj,
+        pid=9999999,
+        status="offline",
+    )
+    found = store.find_reusable_session_by_path(
+        proj, client_type="antigravity-app", current_pid=os.getpid()
+    )
+    assert found is not None and found.session_id == "agy-app-videos-1111"
+
+    # Different client_type is NOT mixed
+    assert (
+        store.find_reusable_session_by_path(
+            proj, client_type="claude-code", current_pid=os.getpid()
+        )
+        is None
+    )
+
+    # Live session owned by a DIFFERENT alive PID (e.g. parent PID) is NOT hijacked
+    store.upsert_session(
+        "agy-app-videos-live",
+        client_type="antigravity-app",
+        project_path=proj,
+        pid=os.getppid(),
+        status="waiting",
+    )
+    store.delete_session("agy-app-videos-1111")
+    assert (
+        store.find_reusable_session_by_path(
+            proj, client_type="antigravity-app", current_pid=os.getpid()
+        )
+        is None
+    )
+

@@ -493,6 +493,51 @@ class StateStore:
                 ).fetchall()
             return [self._row_to_session(r) for r in rows]
 
+    def find_reusable_session_by_path(
+        self,
+        project_path: str,
+        *,
+        client_type: str = "",
+        current_pid: int | None = None,
+    ) -> SessionRecord | None:
+        """Find an existing session for the same workspace that can be safely resumed.
+
+        Reuses a matching workspace session when it belongs to `current_pid` OR when
+        its previous process on this host is offline/dead (e.g. after client reconnect
+        or app restart). Never hijacks a live session owned by a DIFFERENT alive PID.
+        """
+        cleaned = (project_path or "").strip()
+        if not cleaned:
+            return None
+        pid_now = current_pid if current_pid is not None else os.getpid()
+        with self._connect() as conn:
+            if client_type:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sessions
+                    WHERE project_path = ? AND client_type = ? AND hostname = ?
+                    ORDER BY last_active DESC
+                    """,
+                    (cleaned, client_type, self.hostname),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sessions
+                    WHERE project_path = ? AND hostname = ?
+                    ORDER BY last_active DESC
+                    """,
+                    (cleaned, self.hostname),
+                ).fetchall()
+
+            for r in rows:
+                row_pid = r["pid"]
+                if row_pid == pid_now:
+                    return self._row_to_session(r)
+                if r["status"] == "offline" or not _pid_is_alive(row_pid):
+                    return self._row_to_session(r)
+        return None
+
     def update_session(self, session_id: str, **fields: Any) -> SessionRecord | None:
         if not fields:
             return self.get_session(session_id)

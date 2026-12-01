@@ -28,7 +28,7 @@ In 2026, Google (Antigravity Additional Terms Section 6), Anthropic (Claude Code
 - **MCP 2.x Native (`MCPServer`)**: Supports both `stdio` and `streamable-http` transports, MCP `roots/list` workspace discovery, `client_info` fingerprinting, one-command `tgbot` prompt, and read-only `telegram://sessions` resource.
 - **Built for Both Desktop Apps & CLIs**:
   - Collision-free session IDs (`agy-app-webapp-7f2c`, `claude-api-9a1e`, `codex-cli-4d8b`) + short aliases (`/rename`).
-  - **Adaptive chunked waiting** (180s on coding Desktop Apps like Antigravity App / Codex App, 50s on Claude Desktop, 3600s on CLIs) + **15s MCP progress heartbeats** so client tool timeouts never kill remote sessions.
+  - **24-hour persistent waiting** (`86400s` default on Antigravity App/CLI, Claude Code App/CLI, and Codex App/CLI; `50s` chunked wait on standalone Claude Desktop) + **15s MCP progress heartbeats** so long sessions never disconnect or spam duplicate sessions.
   - Explicit `telegram_register_session(project_path=...)` so Desktop Apps launched from `/` or `$HOME` always bind to the real workspace.
 - **SQLite WAL Multi-Process Store + Resilient Leader Failover**:
   - Replaces legacy JSON files with ACID SQLite WAL (`~/.telegram-mcp/state.db`), cross-platform atomic OS file locks (`flock` / `msvcrt`), and automatic standby takeover within 2.5s.

@@ -140,7 +140,7 @@ telegram-mcp-server doctor
 | `telegram_register_session` | 注册/更新会话名、别名与真实 `project_path`（推荐在 Desktop App 中首步调用） |
 | `telegram_report` | 发送结构化汇报（`completed` / `progress` / `error` / `info`），支持 1–6 个一键操作按钮 |
 | `telegram_ask` | ⭐ **原子提问/决策/审批**：发送选项按钮并等待回复，内置 15s MCP 进度心跳保活 |
-| `telegram_wait` | 统一等待指令/回复（`unattended` / `reply`），0.5s 极速唤醒 + 桌面端分段续等（Coding App 默认 180s / Claude Desktop 50s / CLI 3600s） |
+| `telegram_wait` | 统一等待指令/回复（`unattended` / `reply`），0.5s 极速唤醒 + 24 小时超长常驻等待（Antigravity/Claude Code/Codex App 与 CLI 均默认 24h + 15s 进度心跳，Claude Desktop 50s 分段） |
 | `telegram_check_inbox` | ⭐ **非阻塞查收件箱**：长任务中途随时检查用户是否发来纠偏或停止指令 |
 | `telegram_send_code` | 发送带语法高亮的代码片段或 diff（超长自动转为文件附件） |
 | `telegram_send_file` | 发送项目图片（照片预览）或任意文件（文档附件） |

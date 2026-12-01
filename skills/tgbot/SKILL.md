@@ -30,9 +30,9 @@ Immediately call `telegram_register_session`:
   3. Immediately continue to Step 3.
 
 ## Step 3: Enter Continuous Mobile Wait Loop
-Call `telegram_wait(mode="unattended")`:
-1. When `[TELEGRAM_INSTRUCTION]` arrives: execute it, report results via `telegram_report` (with suggested next-step buttons), then call `telegram_wait(mode="unattended")` again.
-2. When `[WAIT_CHUNK_TIMEOUT]` arrives (normal on Desktop Apps across 3-minute / 50-second windows): **do NOT re-send** any report — silently and immediately call `telegram_wait(mode="unattended")` again.
+Call `telegram_wait(mode="unattended")` (pass `session_id` returned in Step 1; defaults to 24h persistent wait with 15s progress keepalives on Antigravity/Claude Code/Codex):
+1. When `[TELEGRAM_INSTRUCTION]` arrives: execute it, report results via `telegram_report` (with suggested next-step buttons), then call `telegram_wait(mode="unattended", session_id=...)` again.
+2. When `[WAIT_CHUNK_TIMEOUT]` arrives: **do NOT re-send** any report or re-register — silently call `telegram_wait(mode="unattended", session_id=...)` again.
 3. When `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]` arrives: acknowledge briefly and return to normal desktop conversation.
 
 ## Formatting & Media Best Practices
