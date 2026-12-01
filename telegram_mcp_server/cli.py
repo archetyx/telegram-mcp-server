@@ -113,26 +113,40 @@ async def interactive_setup() -> None:
         chat_in = input(f"Telegram Chat ID [Enter to keep {existing_chat}]: ").strip()
         chat_id = chat_in or existing_chat
     else:
-        print("Send any message to your bot in Telegram, then press Enter to auto-detect Chat ID.")
-        input("Press Enter after sending a message to your bot...")
-        chat_id = ""
-        try:
-            import httpx
-
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"https://api.telegram.org/bot{bot_token}/getUpdates")
-                updates = resp.json().get("result", [])
-                for upd in reversed(updates):
-                    msg = upd.get("message") or upd.get("edited_message")
-                    if msg and msg.get("chat", {}).get("id") is not None:
-                        chat_id = str(msg["chat"]["id"])
-                        break
-        except Exception as exc:
-            print(f"⚠️  Auto-detection failed: {exc}")
+        print("Enter your Telegram Chat ID directly, OR send a message to your bot and press Enter to auto-detect:")
+        manual_chat = input("Chat ID (or press Enter to auto-detect): ").strip()
+        chat_id = manual_chat
         if chat_id:
-            print(f"✅ Detected Chat ID: {chat_id}")
+            print(f"✅ Using entered Chat ID: {chat_id}")
         else:
-            chat_id = input("Enter your Telegram Chat ID manually: ").strip()
+            detected_label = ""
+            try:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.get(f"https://api.telegram.org/bot{bot_token}/getUpdates")
+                    updates = resp.json().get("result", [])
+                    for upd in reversed(updates):
+                        msg = upd.get("message") or upd.get("edited_message")
+                        chat = msg.get("chat", {}) if isinstance(msg, dict) else {}
+                        if chat.get("id") is not None:
+                            chat_id = str(chat["id"])
+                            detected_label = (
+                                chat.get("username")
+                                or chat.get("title")
+                                or chat.get("first_name")
+                                or ""
+                            )
+                            break
+            except Exception as exc:
+                print(f"⚠️  Auto-detection failed: {exc}")
+            if chat_id:
+                who = f" ({detected_label})" if detected_label else ""
+                confirm = input(f"✅ Detected Chat ID: {chat_id}{who}. Use this? [Y/n]: ").strip().lower()
+                if confirm not in {"", "y", "yes"}:
+                    chat_id = input("Enter your Telegram Chat ID manually: ").strip()
+            else:
+                chat_id = input("Enter your Telegram Chat ID manually: ").strip()
 
     if not chat_id:
         print("❌ Chat ID is required.")
