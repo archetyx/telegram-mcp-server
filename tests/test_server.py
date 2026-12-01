@@ -204,7 +204,8 @@ async def test_real_stdio_mcp_handshake_and_client_detection(tmp_path: Path):
             assert "telegram_manage_sessions" not in names
 
             prompts = await session.list_prompts()
-            assert any(p.name == "remote_control" for p in prompts.prompts)
+            prompt_names = {p.name for p in prompts.prompts}
+            assert {"tgbot", "remote_control"}.issubset(prompt_names)
 
             resources = await session.list_resources()
             assert any(str(r.uri) == "telegram://sessions" for r in resources.resources)

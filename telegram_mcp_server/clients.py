@@ -393,66 +393,96 @@ def configure_codex(
 
 
 # ------------------------------------------------------------------
-# Companion Agent Skill Installer
+# Companion `/tgbot` Slash-Command Skill Installer
 # ------------------------------------------------------------------
 
-DEFAULT_SKILL_CONTENT = """---
-name: telegram-remote-control
-description: Use when the user asks to report progress to Telegram, enter unattended/remote-control mode, ask for mobile approval/decisions, or coordinate tasks from their phone via Telegram MCP Server.
+DEFAULT_TGBOT_SKILL = """---
+name: tgbot
+description: Activate Telegram Remote Control Mode (/tgbot [optional task]). Registers the current workspace, executes any requested task, sends structured reports with clickable action buttons to Telegram, and loops via telegram_wait for mobile instructions.
 ---
 
-# Telegram Remote Control Workflow
+# `/tgbot` — Telegram Remote Control Mode
 
-1. In Desktop Apps (Antigravity App, Claude Desktop, Codex App), call `telegram_register_session(project_path="<workspace path>")` first so the real workspace is attached.
-2. Report milestones and completions with `telegram_report(event=..., summary=..., details=..., actions=[...])`.
-3. Ask questions, decisions, or approvals atomically with `telegram_ask(question=..., kind=..., options=[...])`.
-4. In unattended/remote mode, immediately follow reports with `telegram_wait(mode="unattended")`.
-5. If `telegram_wait` or `telegram_ask` returns `[WAIT_CHUNK_TIMEOUT]`, do NOT resend the previous message — simply call `telegram_wait` again cleanly.
-6. During long tasks, call `telegram_check_inbox` periodically to catch urgent instructions or stop commands.
-7. Exit the remote loop cleanly on `[EXIT_REMOTE_MODE]`.
+1. Immediately call `telegram_register_session(project_path="<current workspace absolute path>")`.
+2. If the user gave a task after `/tgbot`: execute it (using `telegram_ask` for decisions/approvals and `telegram_check_inbox` mid-flight), then report via `telegram_report(event="completed", summary=..., details=..., actions=[...])`.
+3. If the user typed `/tgbot` with no task: immediately call `telegram_report(event="info", summary="✅ 会话已接入 Telegram 远程控制，随时可发指令", actions=[...])` with 2-3 workspace-relevant starter buttons.
+4. Immediately enter `telegram_wait(mode="unattended")`.
+5. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, do NOT re-send any report — silently call `telegram_wait(mode="unattended")` again.
+6. Exit cleanly when `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]` is received.
 """
 
 
 def _load_bundled_skill() -> str:
     pkg_dir = Path(__file__).resolve().parent
     for candidate in (
-        pkg_dir / "data" / "SKILL.md",
-        pkg_dir.parent / "skills" / "telegram-remote-control" / "SKILL.md",
+        pkg_dir / "data" / "tgbot_SKILL.md",
+        pkg_dir.parent / "skills" / "tgbot" / "SKILL.md",
     ):
         if candidate.exists():
             try:
                 return candidate.read_text(encoding="utf-8")
             except Exception:
                 pass
-    return DEFAULT_SKILL_CONTENT
+    return DEFAULT_TGBOT_SKILL
+
+
+def _build_slash_prompt_file(skill_text: str) -> str:
+    """Create a top-level slash-command markdown wrapper supporting `$ARGUMENTS`."""
+    body = skill_text
+    if body.startswith("---"):
+        parts = body.split("---", 2)
+        if len(parts) == 3:
+            body = parts[2].lstrip()
+    return (
+        "---\n"
+        "description: Enter Telegram Remote Control Mode (/tgbot [optional task])\n"
+        "---\n\n"
+        f"{body}\n\n"
+        "User task argument (if any): $ARGUMENTS\n"
+    )
 
 
 def install_companion_skills(
     targets: list[str] | None = None, *, base_home: Path | None = None
 ) -> list[Path]:
-    """Install `telegram-remote-control` SKILL.md into Antigravity, Claude Code, and Codex."""
+    """Install `/tgbot` slash-command skill into Antigravity, Claude Code, and Codex."""
     home = base_home or Path.home()
     chosen = set(targets or ["antigravity", "claude-code", "codex"])
     skill_text = _load_bundled_skill()
+    prompt_text = _build_slash_prompt_file(skill_text)
     installed: list[Path] = []
 
-    target_dirs: list[Path] = []
+    skill_dirs: list[Path] = []
+    extra_files: list[tuple[Path, str]] = []
+
     if "antigravity" in chosen:
-        target_dirs.append(home / ".agents" / "skills" / "telegram-remote-control")
+        # Official Antigravity 2.0 global skills directory (activates `/tgbot` directly!)
+        skill_dirs.append(home / ".gemini" / "config" / "skills" / "tgbot")
+        skill_dirs.append(home / ".agents" / "skills" / "tgbot")
         if (home / ".gemini" / "antigravity").exists():
-            target_dirs.append(
-                home / ".gemini" / "antigravity" / "skills" / "telegram-remote-control"
+            skill_dirs.append(home / ".gemini" / "antigravity" / "skills" / "tgbot")
+        if (home / ".gemini" / "antigravity" / "global_workflows").exists():
+            extra_files.append(
+                (home / ".gemini" / "antigravity" / "global_workflows" / "tgbot.md", prompt_text)
             )
     if "claude-code" in chosen:
-        target_dirs.append(home / ".claude" / "skills" / "telegram-remote-control")
+        skill_dirs.append(home / ".claude" / "skills" / "tgbot")
+        extra_files.append((home / ".claude" / "commands" / "tgbot.md", prompt_text))
     if "codex" in chosen:
-        target_dirs.append(home / ".codex" / "skills" / "telegram-remote-control")
+        skill_dirs.append(home / ".codex" / "skills" / "tgbot")
+        extra_files.append((home / ".codex" / "prompts" / "tgbot.md", prompt_text))
 
-    for directory in target_dirs:
+    for directory in skill_dirs:
         directory.mkdir(parents=True, exist_ok=True)
         dest = directory / "SKILL.md"
         dest.write_text(skill_text, encoding="utf-8")
         installed.append(dest)
+
+    for dest, content in extra_files:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        installed.append(dest)
+
     return installed
 
 

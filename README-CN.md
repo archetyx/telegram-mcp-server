@@ -76,9 +76,17 @@ telegram-mcp-server setup
 2. 验证 Telegram Bot Token 并自动检测你的 `CHAT_ID`
 3. 写入统一安全配置 `~/.telegram-mcp/config.json`（权限 `0600`，项目级配置无需暴露 Token）
 4. 自动安全合并各客户端的 MCP 配置文件并设置长超时
-5. 可选一键安装配套 Agent Skill (`telegram-remote-control/SKILL.md`)，让 AI 自动掌握最佳远程协作工作流！
+5. 可选一键安装配套 **`/tgbot`** 斜杠命令 Skill（自动写入 `~/.gemini/config/skills/tgbot/SKILL.md`、`~/.claude/skills/tgbot/SKILL.md`、`~/.claude/commands/tgbot.md`、`~/.codex/skills/tgbot/SKILL.md`、`~/.codex/prompts/tgbot.md`）
 
-### 3. 各客户端配置路径参考
+### 3. 一键使用：输入 `/tgbot` 即可！
+
+配置完成后重启客户端，无需背诵任何长提示词，在对话框里直接输入：
+- **`/tgbot`** — 一秒注册当前工作区、向手机发送带快捷按钮的就绪通知，并自动进入远程控制等待循环！
+- **`/tgbot 分析当前项目并修复测试报错`** — 自动注册会话 → 执行任务 → 汇报结果并附建议按钮 → 等待你手机上的下一条指令！
+
+（Codex 用户可使用 `/prompts:tgbot` 或 `$tgbot`；如已安装过但想补装 `/tgbot` 斜杠命令，直接运行 `telegram-mcp-server install-skill` 即可。）
+
+### 4. 各客户端配置路径参考
 
 | 客户端 | 全局配置文件 | 项目配置文件 |
 |---|---|---|

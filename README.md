@@ -71,9 +71,15 @@ Detects and configures:
 - **Claude Code CLI / Desktop App** → `~/.claude.json` + `~/.claude/settings.json`
 - **Claude Desktop** → OS-specific `claude_desktop_config.json`
 - **Codex Desktop App / `codex` CLI** → `~/.codex/config.toml`
-- Shared credentials in `~/.telegram-mcp/config.json` (`0600`) + optional companion `SKILL.md` installation (`telegram-mcp-server install-skill`).
+- Shared credentials in `~/.telegram-mcp/config.json` (`0600`) + one-command **`/tgbot`** slash-command skill installation (`telegram-mcp-server install-skill`) across Antigravity (`~/.gemini/config/skills/tgbot/SKILL.md`), Claude Code (`~/.claude/skills/tgbot/SKILL.md` + `~/.claude/commands/tgbot.md`), and Codex (`~/.codex/skills/tgbot/SKILL.md` + `~/.codex/prompts/tgbot.md`).
 
-### 3. Optional Dedicated Hub Daemon & Diagnostics
+### 3. One-Command Activation: Just Type `/tgbot`
+
+After restarting Antigravity, Claude Code, or Codex, simply type:
+- **`/tgbot`** — registers the current workspace, sends a ready card with starter buttons to Telegram, and enters the unattended remote loop.
+- **`/tgbot <your task>`** — registers the workspace, executes the task, reports results with action buttons, and waits for your next mobile instruction.
+
+### 4. Optional Dedicated Hub Daemon & Diagnostics
 
 ```bash
 telegram-mcp-server daemon start

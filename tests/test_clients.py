@@ -59,7 +59,12 @@ def test_configure_all_four_client_surfaces(tmp_path: Path):
 
 def test_companion_skill_installer_and_shared_config(tmp_path: Path, monkeypatch):
     installed = install_companion_skills(["antigravity", "claude-code", "codex"], base_home=tmp_path)
-    assert len(installed) == 3
+    assert (tmp_path / ".gemini" / "config" / "skills" / "tgbot" / "SKILL.md").exists()
+    assert (tmp_path / ".agents" / "skills" / "tgbot" / "SKILL.md").exists()
+    assert (tmp_path / ".claude" / "skills" / "tgbot" / "SKILL.md").exists()
+    assert (tmp_path / ".claude" / "commands" / "tgbot.md").exists()
+    assert (tmp_path / ".codex" / "skills" / "tgbot" / "SKILL.md").exists()
+    assert (tmp_path / ".codex" / "prompts" / "tgbot.md").exists()
     for p in installed:
         assert p.exists()
         content = p.read_text(encoding="utf-8")

@@ -186,17 +186,17 @@ async def interactive_setup() -> None:
         p = configure_codex(bot_token, chat_id, scope="user", command=cmd, args=args)
         print(f"✅ Codex App / CLI configured: {p}")
 
-    # Step 5: Optional companion Agent Skill installation
+    # Step 5: Optional `/tgbot` slash-command Skill installation
     print()
     install_sk = (
-        input("Install companion `telegram-remote-control` Agent Skill for AI clients? [Y/n]: ")
+        input("Install `/tgbot` slash-command Skill for AI clients (recommended)? [Y/n]: ")
         .strip()
         .lower()
     )
     if install_sk in {"", "y", "yes"}:
         paths = install_companion_skills(selected_keys)
         for p in paths:
-            print(f"✅ Installed skill: {p}")
+            print(f"✅ Installed /tgbot skill: {p}")
 
     # Step 6: Send test notification
     print()
@@ -206,7 +206,7 @@ async def interactive_setup() -> None:
             f"✅ <b>Telegram MCP Server v{__version__} 配置完成！</b>\n\n"
             f"已配置客户端: <code>{', '.join(selected_keys)}</code>\n"
             f"🛡️ 纯官方 MCP 协议接入，零封号风险\n"
-            f"💡 发送 /sessions 查看多会话面板，或发送 /launch 查看接入指引",
+            f"⚡ 在客户端里直接输入 <code>/tgbot</code> 即可一键接入远程控制！",
             parse_mode="HTML",
         )
         print("✅ Test notification sent to Telegram!")
@@ -216,11 +216,13 @@ async def interactive_setup() -> None:
     print()
     print("=" * 60)
     print("🎉 Setup complete!")
-    print("Optional: start the dedicated background Telegram Hub daemon:")
-    print("  telegram-mcp-server daemon start")
+    print("1. Start the background Telegram Hub daemon (recommended):")
+    print("   telegram-mcp-server daemon start")
+    print("2. Restart your AI app (Antigravity / Claude Code / Codex) and type:")
+    print("   /tgbot")
     print()
     print("Check full health anytime:")
-    print("  telegram-mcp-server doctor")
+    print("   telegram-mcp-server doctor")
     print("=" * 60)
 
 

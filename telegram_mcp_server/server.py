@@ -1008,22 +1008,20 @@ def create_mcp_server(
             )
 
     # ------------------------------------------------------------------
-    # MCP Prompt & Resource
+    # MCP Prompts & Resource
     # ------------------------------------------------------------------
-    @mcp.prompt(
-        name="remote_control",
-        title="Start Telegram Remote Control Mode",
-        description="Enter bidirectional Telegram remote-control loop for an optional initial task.",
-    )
-    def prompt_remote_control(task: str = "") -> str:
+    def _build_remote_control_prompt(task: str = "") -> str:
         task_line = (
             f"Start by executing this task:\n{task.strip()}\n"
             if task.strip()
-            else "First greet the user on Telegram via `telegram_report(event='info', ...)` and await instructions.\n"
+            else (
+                "Immediately call `telegram_report(event='info', summary='✅ 会话已接入 Telegram 远程控制，随时可发指令', "
+                "actions=[...])` with 2-3 helpful workspace starter buttons.\n"
+            )
         )
         return (
             "Enter Telegram Remote Control Mode:\n"
-            "1. Call `telegram_register_session` with this workspace's `project_path`.\n"
+            "1. Call `telegram_register_session` with this workspace's absolute `project_path`.\n"
             f"2. {task_line}"
             "3. When you need user approval or a decision, use `telegram_ask`.\n"
             "4. When a step completes, report clearly using `telegram_report` (with 2-4 suggested action buttons).\n"
@@ -1031,6 +1029,22 @@ def create_mcp_server(
             "6. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, call `telegram_wait` again silently without re-reporting.\n"
             "7. Repeat until `[EXIT_REMOTE_MODE]` is received."
         )
+
+    @mcp.prompt(
+        name="tgbot",
+        title="Start Telegram Remote Control (/tgbot)",
+        description="One-command shortcut to connect this session to Telegram remote control.",
+    )
+    def prompt_tgbot(task: str = "") -> str:
+        return _build_remote_control_prompt(task)
+
+    @mcp.prompt(
+        name="remote_control",
+        title="Start Telegram Remote Control Mode",
+        description="Enter bidirectional Telegram remote-control loop for an optional initial task.",
+    )
+    def prompt_remote_control(task: str = "") -> str:
+        return _build_remote_control_prompt(task)
 
     @mcp.resource(
         "telegram://sessions",

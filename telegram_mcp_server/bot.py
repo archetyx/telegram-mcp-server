@@ -271,18 +271,16 @@ class TelegramBotHub:
     @staticmethod
     def _launch_guide_html() -> str:
         return (
-            "📖 <b>官方客户端安全接入指南（100% 合规纯 MCP）</b>\n\n"
-            "为严格遵守 Google / Anthropic / OpenAI 服务条款、杜绝第三方 Wrapper 封号风险，"
-            "请在电脑或服务器终端/桌面端手动打开官方客户端会话：\n\n"
-            "⚡ <b>Antigravity CLI / App</b>:\n"
-            "• Desktop App：直接新开对话，输入 <code>进入 Telegram 远程控制模式</code>\n"
-            "• CLI：<code>TELEGRAM_SESSION=my-task agy --mode=auto</code>\n\n"
-            "🟣 <b>Claude Code CLI / App</b>:\n"
-            "• Desktop App / CLI：<code>TELEGRAM_SESSION=my-task claude</code>\n\n"
-            "🟢 <b>Codex CLI / App</b>:\n"
-            "• Desktop App / CLI：<code>TELEGRAM_SESSION=my-task codex</code>\n\n"
-            "💡 <b>外出前小技巧</b>：可预先在官方客户端中开 1–2 个待命会话并输入“进入远程控制模式”，"
-            "出门后即可随时在手机上用 /sessions 切换并派发新任务！"
+            "📖 <b>官方客户端一键接入指南（100% 合规纯 MCP）</b>\n\n"
+            "在官方客户端中打开任意项目会话，直接输入 <code>/tgbot</code>（或 <code>/tgbot 任务描述</code>）即可一键接管：\n\n"
+            "⚡ <b>Antigravity Desktop App / IDE / agy CLI</b>:\n"
+            "• 对话框直接输入：<code>/tgbot</code> 或 <code>/tgbot 分析当前项目</code>\n\n"
+            "🟣 <b>Claude Code Desktop App / CLI</b>:\n"
+            "• 对话框直接输入：<code>/tgbot</code> 或 <code>/tgbot 修复单元测试</code>\n\n"
+            "🟢 <b>Codex Desktop App / CLI</b>:\n"
+            "• 对话框直接输入：<code>/prompts:tgbot</code> 或 <code>$tgbot</code>\n\n"
+            "💡 <b>外出前小技巧</b>：出门前在官方客户端开 1–2 个会话输入 <code>/tgbot</code> 待命，"
+            "出门后即可随时在 Telegram 里用 /sessions 切换并派发任务！"
         )
 
     # ------------------------------------------------------------------
