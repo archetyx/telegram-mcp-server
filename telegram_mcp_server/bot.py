@@ -1005,7 +1005,7 @@ class TelegramBotHub:
         app.add_handler(CommandHandler("start", self.cmd_help))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("launch", self.cmd_launch))
-        app.add_handler(CommandHandler(["sessions", "s"], self.cmd_sessions))
+        app.add_handler(CommandHandler(["sessions", "session", "s"], self.cmd_sessions))
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler(["use", "switch", "keep"], self.cmd_use))
         app.add_handler(CommandHandler("to", self.cmd_to))

@@ -275,7 +275,18 @@ def configure_antigravity(
     if env:
         entry["env"] = env
     data["mcpServers"]["telegram"] = entry
-    return _save_json(path, data)
+    saved = _save_json(path, data)
+
+    # Also sync legacy ~/.gemini/antigravity/mcp_config.json if it already exists (pre-2.0 / IDE)
+    if scope == "user" and config_path is None:
+        legacy_path = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+        if legacy_path.exists():
+            legacy_data = _load_json(legacy_path)
+            legacy_data.setdefault("mcpServers", {})
+            legacy_data["mcpServers"]["telegram"] = entry
+            _save_json(legacy_path, legacy_data)
+
+    return saved
 
 
 def configure_claude_code(
