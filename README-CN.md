@@ -83,6 +83,7 @@ telegram-mcp-server setup
 配置完成后重启客户端，无需背诵任何长提示词，在对话框里直接输入：
 - **`/tgbot`** — 一秒注册当前工作区、向手机发送带快捷按钮的就绪通知，并自动进入远程控制等待循环！
 - **`/tgbot 分析当前项目并修复测试报错`** — 自动注册会话 → 执行任务 → 汇报结果并附建议按钮 → 等待你手机上的下一条指令！
+- **`/tgbot once 分析当前项目`** — 非阻塞单次汇报模式：执行任务 → 汇报到手机后立即停止，**不进入 `telegram_wait` 占用桌面端主线程**！
 
 （Codex 用户可使用 `/prompts:tgbot` 或 `$tgbot`；如已安装过但想补装 `/tgbot` 斜杠命令，直接运行 `telegram-mcp-server install-skill` 即可。）
 
@@ -139,13 +140,13 @@ telegram-mcp-server doctor
 | `telegram_register_session` | 注册/更新会话名、别名与真实 `project_path`（推荐在 Desktop App 中首步调用） |
 | `telegram_report` | 发送结构化汇报（`completed` / `progress` / `error` / `info`），支持 1–6 个一键操作按钮 |
 | `telegram_ask` | ⭐ **原子提问/决策/审批**：发送选项按钮并等待回复，内置 15s MCP 进度心跳保活 |
-| `telegram_wait` | 统一等待指令/回复（`unattended` / `reply`），0.5s 极速唤醒 + 桌面端安全分段续等 |
+| `telegram_wait` | 统一等待指令/回复（`unattended` / `reply`），0.5s 极速唤醒 + 桌面端分段续等（Coding App 默认 180s / Claude Desktop 50s / CLI 3600s） |
 | `telegram_check_inbox` | ⭐ **非阻塞查收件箱**：长任务中途随时检查用户是否发来纠偏或停止指令 |
 | `telegram_send_code` | 发送带语法高亮的代码片段或 diff（超长自动转为文件附件） |
 | `telegram_send_file` | 发送项目图片（照片预览）或任意文件（文档附件） |
 | `telegram_session_info` | 上报当前会话上下文、Token 占用、运行时长与只读在线会话概览 |
 
-- **MCP Prompt**：`remote_control`（一键启动远程控制闭环指令模板）
+- **MCP Prompt**：`tgbot`（`/tgbot` 一键启动远程控制闭环，支持 `once <task>` 非阻塞模式）
 - **MCP Resource**：`telegram://sessions`（只读实时会话状态 JSON）
 
 > 如需兼容 v0.2.x 旧工具名（`telegram_notify_with_actions`、`telegram_unattended_mode`），可设置环境变量 `TELEGRAM_LEGACY_TOOLS=1`。

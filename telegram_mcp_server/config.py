@@ -138,7 +138,8 @@ class Settings:
     client_hint: str | None = None
     max_wait: int = 604800  # 7 days upper cap
     default_cli_wait: int = 3600  # 1 hour per chunk on CLI
-    default_desktop_wait: int = 50  # Safe under 60s hard desktop MCP timeout
+    default_app_wait: int = 180  # 3 min per chunk on coding Desktop Apps (Antigravity / Codex / Claude Code App)
+    default_desktop_wait: int = 50  # Safe under 60s hard Claude Desktop MCP timeout
     wait_timeout_override: int | None = None
     local_poll_min: float = 0.5
     local_poll_max: float = 3.0
@@ -175,10 +176,17 @@ class Settings:
                 "Run `telegram-mcp-server setup` or set TELEGRAM_CHAT_ID."
             )
 
-    def get_default_wait_seconds(self, is_desktop: bool = False) -> int:
+    def get_default_wait_seconds(self, client_type: str | bool = False) -> int:
         if self.wait_timeout_override is not None:
             return max(5, min(self.wait_timeout_override, self.max_wait))
-        return self.default_desktop_wait if is_desktop else self.default_cli_wait
+        if isinstance(client_type, bool):
+            return self.default_desktop_wait if client_type else self.default_cli_wait
+        ct = (client_type or "").lower()
+        if ct == "claude-desktop":
+            return self.default_desktop_wait
+        if any(tag in ct for tag in ("app", "desktop", "ide")):
+            return self.default_app_wait
+        return self.default_cli_wait
 
 
 def load_settings(config_path: Path | None = None) -> Settings:
@@ -212,6 +220,9 @@ def load_settings(config_path: Path | None = None) -> Settings:
         max_wait=_parse_int(os.getenv("TELEGRAM_MAX_WAIT") or file_cfg.get("max_wait"), 604800),
         default_cli_wait=_parse_int(
             os.getenv("TELEGRAM_CLI_WAIT") or file_cfg.get("cli_wait"), 3600
+        ),
+        default_app_wait=_parse_int(
+            os.getenv("TELEGRAM_APP_WAIT") or file_cfg.get("app_wait"), 180
         ),
         default_desktop_wait=_parse_int(
             os.getenv("TELEGRAM_DESKTOP_WAIT") or file_cfg.get("desktop_wait"), 50

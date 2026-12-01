@@ -241,7 +241,8 @@ def cmd_show_config() -> None:
     print(f"Primary Chat ID    : {settings.primary_chat_id or '❌ Not set'}")
     print(f"Allowed Chat IDs   : {', '.join(settings.allowed_chat_ids) or '❌ None'}")
     print(f"Wait chunk (CLI)   : {settings.default_cli_wait}s")
-    print(f"Wait chunk (App)   : {settings.default_desktop_wait}s")
+    print(f"Wait chunk (App)   : {settings.default_app_wait}s")
+    print(f"Wait chunk (Claude): {settings.default_desktop_wait}s")
     print()
     print("Detected AI Clients:")
     for c in detect_all_clients():

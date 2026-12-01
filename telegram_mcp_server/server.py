@@ -14,6 +14,7 @@ import logging
 import os
 import platform
 import secrets
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -49,13 +50,13 @@ Telegram MCP Server bridges this AI coding session with the user's Telegram mobi
 for structured reporting, interactive questions/approvals, and human-to-agent instruction delivery.
 
 Core workflow for Remote Control / Unattended Mode:
-1. If you are in a Desktop App (or your working directory is `/` or `$HOME`), call `telegram_register_session` with the real `project_path` first.
+1. Call `telegram_register_session` with the real absolute `project_path` first (especially in Desktop Apps whose process cwd may be `/` or `$HOME`).
 2. While executing long tasks, periodically call `telegram_check_inbox` to catch urgent user course-corrections or stop requests without blocking.
 3. When you need a decision, clarification, or approval before risky operations, call `telegram_ask` (atomic send + wait with clickable options).
 4. After completing a milestone or task, call `telegram_report` with a concise structured `summary` and 2-4 helpful next-step `actions` buttons.
 5. In Remote Control / Unattended Mode, immediately follow `telegram_report` with `telegram_wait(mode="unattended")` to receive the next instruction.
 6. If `telegram_wait` or `telegram_ask` returns `[WAIT_CHUNK_TIMEOUT]`, DO NOT re-send the previous report/question — simply call `telegram_wait` again to continue waiting cleanly across Desktop App timeout boundaries.
-7. Exit the remote loop cleanly when `telegram_wait` returns `[EXIT_REMOTE_MODE]`.
+7. Exit the remote loop cleanly when `telegram_wait` returns `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]`.
 """.strip()
 
 
@@ -76,39 +77,150 @@ class QuestionOption(BaseModel):
 
 
 def _detect_parent_process_name() -> str:
-    ppid = os.getppid()
+    """Inspect up to 3 ancestor processes on Linux/macOS to identify GUI Desktop Apps vs CLIs."""
+    parts: list[str] = []
+    pid = os.getppid()
+    seen: set[int] = set()
+
+    for _ in range(3):
+        if not pid or pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+
+        # Linux /proc fast path
+        proc_dir = Path(f"/proc/{pid}")
+        if proc_dir.exists():
+            try:
+                cmdline = (
+                    (proc_dir / "cmdline")
+                    .read_bytes()
+                    .replace(b"\x00", b" ")
+                    .decode("utf-8", errors="ignore")
+                    .strip()
+                )
+                comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                if cmdline:
+                    parts.append(cmdline)
+                elif comm:
+                    parts.append(comm)
+                stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen != -1:
+                    fields = stat_text[rparen + 2 :].split()
+                    pid = int(fields[1]) if len(fields) > 1 else 0
+                else:
+                    pid = 0
+                continue
+            except Exception:
+                break
+
+        # macOS / BSD POSIX `ps` fallback (also works in minimal environments without /proc)
+        if os.name != "nt":
+            try:
+                res = subprocess.run(
+                    ["ps", "-o", "ppid=,args=", "-p", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                )
+                line = (res.stdout or "").strip()
+                if not line:
+                    break
+                tokens = line.split(None, 1)
+                if len(tokens) == 2:
+                    next_pid_str, args_str = tokens
+                    parts.append(args_str.strip())
+                    pid = int(next_pid_str) if next_pid_str.isdigit() else 0
+                else:
+                    break
+            except Exception:
+                break
+        else:
+            break
+
+    return " ".join(parts).lower()[:600]
+
+
+def _default_cwd() -> str:
     try:
-        comm_path = Path(f"/proc/{ppid}/comm")
-        if comm_path.exists():
-            return comm_path.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        return str(Path.cwd().resolve())
     except Exception:
-        pass
-    return ""
+        return ""
 
 
-def detect_client_type(settings: Settings, client_name_from_mcp: str = "") -> str:
+def _is_generic_path(path: str) -> bool:
+    """Return True if path is unset or a generic Desktop App launch cwd (`/` or `$HOME`)."""
+    cleaned = (path or "").strip()
+    if not cleaned:
+        return True
+    try:
+        p = Path(cleaned).expanduser().resolve()
+        if p == Path(p.anchor):
+            return True
+        if p == Path.home().resolve():
+            return True
+    except Exception:
+        return cleaned in {"/", "~"}
+    return False
+
+
+def detect_client_type(
+    settings: Settings,
+    client_name_from_mcp: str = "",
+    *,
+    parent_process: str | None = None,
+    cwd: str | None = None,
+    system: str | None = None,
+) -> str:
     """Identify the connecting AI surface (Antigravity / Claude Code / Codex, App vs CLI)."""
     if settings.client_hint:
         return settings.client_hint.lower()
 
-    raw = (client_name_from_mcp or "").lower()
-    parent = _detect_parent_process_name()
-    combined = f"{raw} {parent}"
+    raw = (client_name_from_mcp or "").lower().strip()
+    parent = (
+        parent_process.lower() if parent_process is not None else _detect_parent_process_name()
+    )
+    combined = f"{raw} {parent}".strip()
+    sys_name = system if system is not None else platform.system()
+    resolved_cwd = cwd if cwd is not None else _default_cwd()
+    mac_root_gui = sys_name == "Darwin" and resolved_cwd == "/"
 
-    if "antigravity" in combined or "agy" in combined or os.getenv("ANTIGRAVITY_SESSION"):
-        if any(k in combined for k in ("app", "desktop", "electron", "ide")):
+    gui_markers = (
+        "app",
+        "desktop",
+        "electron",
+        "ide",
+        ".app/",
+        "language_server",
+        "helper",
+        "jetski",
+    )
+
+    if (
+        "antigravity" in combined
+        or "agy" in combined
+        or "jetski" in combined
+        or os.getenv("ANTIGRAVITY_SESSION")
+    ):
+        if any(k in combined for k in gui_markers) or mac_root_gui:
+            return "antigravity-app"
+        if "cli" in combined or "agy" in raw:
+            return "antigravity-cli"
+        # Plain "antigravity" MCP client name without "cli" is Antigravity Desktop App / IDE
+        if "antigravity" in raw:
             return "antigravity-app"
         return "antigravity-cli"
 
     if "codex" in combined or os.getenv("CODEX_SANDBOX") or os.getenv("CODEX_THREAD_ID"):
-        if any(k in combined for k in ("app", "desktop", "chatgpt")):
+        if any(k in combined for k in ("app", "desktop", "chatgpt", ".app/", "electron")) or mac_root_gui:
             return "codex-app"
         return "codex-cli"
 
     if "claude" in combined or os.getenv("CLAUDECODE") or os.getenv("CLAUDE_CODE_ENTRYPOINT"):
-        if "desktop" in combined or "claude-ai" in raw:
+        if "desktop" in combined or "claude-ai" in raw or "/claude.app/" in combined:
             return "claude-desktop"
-        if "app" in combined:
+        if "app" in combined or mac_root_gui:
             return "claude-code-app"
         return "claude-code"
 
@@ -152,13 +264,6 @@ def _uri_to_local_path(uri: str) -> str | None:
     return None
 
 
-def _default_cwd() -> str:
-    try:
-        return str(Path.cwd().resolve())
-    except Exception:
-        return ""
-
-
 def _local_poll_interval(elapsed: float, min_sec: float, max_sec: float) -> float:
     """Fast local SQLite poll interval (zero Telegram API cost)."""
     if elapsed < 30:
@@ -173,18 +278,51 @@ def _local_poll_interval(elapsed: float, min_sec: float, max_sec: float) -> floa
 class ServerRuntime:
     """Tracks per-connection MCP sessions, heartbeats, and Telegram API calls."""
 
-    def __init__(self, settings: Settings, store: StateStore, api: TelegramClient):
+    def __init__(
+        self,
+        settings: Settings,
+        store: StateStore,
+        api: TelegramClient,
+        *,
+        transport_mode: str = "stdio",
+    ):
         self.settings = settings
         self.store = store
         self.api = api
+        self.transport_mode = transport_mode
         self._conn_sessions: dict[str, str] = {}
+        self._path_sessions: dict[str, str] = {}
+        self._owned_sessions: set[str] = set()
         self._heartbeat_task: asyncio.Task[None] | None = None
 
-    @staticmethod
-    def _conn_key(ctx: Context | None) -> str:
+    def _conn_key(self, ctx: Context | None) -> str:
+        """Return a stable connection key across tool calls.
+
+        NOTE: In `mcp>=2.0`, `ctx.session` is instantiated per request, so `id(ctx.session)`
+        changes on EVERY tool call. We key by HTTP `mcp-session-id` header first, then
+        deterministic `"stdio"` in stdio mode, then the underlying persistent `_connection`.
+        """
         if ctx is not None:
             try:
-                return f"sess-{id(ctx.session)}"
+                rc = getattr(ctx, "request_context", None)
+                req = getattr(rc, "request", None) if rc is not None else None
+                headers = getattr(req, "headers", None) if req is not None else None
+                if headers is not None:
+                    mcp_sid = headers.get("mcp-session-id") or headers.get("Mcp-Session-Id")
+                    if mcp_sid:
+                        return f"http-{mcp_sid}"
+            except Exception:
+                pass
+
+        if self.transport_mode == "stdio":
+            return "stdio"
+
+        if ctx is not None:
+            try:
+                mcp_sess = ctx.session
+                underlying = getattr(mcp_sess, "_connection", None)
+                if underlying is not None:
+                    return f"conn-{id(underlying)}"
             except Exception:
                 pass
         return "default"
@@ -222,50 +360,106 @@ class ServerRuntime:
         self,
         ctx: Context | None,
         *,
+        session_id: str = "",
         explicit_name: str = "",
         project_path: str = "",
         current_task: str = "",
         alias: str = "",
         announce: bool = True,
+        explicit_register: bool = False,
     ) -> SessionRecord:
-        """Lazily register or update the session bound to this MCP connection."""
+        """Lazily register or reuse/update the session bound to this MCP connection."""
         conn_key = self._conn_key(ctx)
-        existing_sid = self._conn_sessions.get(conn_key)
+        normalized_path = (
+            str(Path(project_path).expanduser().resolve()) if project_path.strip() else ""
+        )
 
-        if existing_sid:
-            sess = self.store.get_session(existing_sid)
-            if sess:
-                updates: dict[str, Any] = {"pid": os.getpid(), "heartbeat_at": time.time()}
-                if project_path:
-                    updates["project_path"] = str(Path(project_path).expanduser().resolve())
-                if current_task:
-                    updates["current_task"] = current_task[:200]
-                if sess.status == "offline":
-                    updates["status"] = "running"
-                sess = self.store.update_session(existing_sid, **updates) or sess
-                if alias:
-                    self.store.set_alias(existing_sid, alias)
-                    sess = self.store.get_session(existing_sid) or sess
-                return sess
+        # 1. Resolve an existing session to reuse (preventing duplicate sessions across calls!)
+        sess: SessionRecord | None = None
+        if session_id.strip():
+            sess = self.store.resolve_session(session_id.strip())
 
+        if sess is None and explicit_name.strip():
+            slug = sanitize_slug(explicit_name, fallback="session", max_len=40)
+            candidate = self.store.get_session(slug)
+            if candidate and (
+                candidate.session_id in self._owned_sessions or candidate.pid == os.getpid()
+            ):
+                sess = candidate
+
+        if sess is None and normalized_path and not _is_generic_path(normalized_path):
+            path_sid = self._path_sessions.get(normalized_path)
+            if path_sid:
+                sess = self.store.get_session(path_sid)
+
+        if sess is None:
+            existing_sid = self._conn_sessions.get(conn_key)
+            if existing_sid:
+                candidate = self.store.get_session(existing_sid)
+                if candidate:
+                    # If an explicit register targets a DIFFERENT real project on a shared
+                    # stdio process (e.g., two concurrent tabs in Antigravity App), keep them
+                    # isolated as distinct sessions instead of overwriting the first workspace.
+                    is_different_workspace = (
+                        explicit_register
+                        and bool(normalized_path)
+                        and not _is_generic_path(normalized_path)
+                        and bool(candidate.project_path)
+                        and not _is_generic_path(candidate.project_path)
+                        and candidate.project_path != normalized_path
+                    )
+                    if not is_different_workspace:
+                        sess = candidate
+
+        if sess is not None:
+            updates: dict[str, Any] = {"pid": os.getpid(), "heartbeat_at": time.time()}
+            if normalized_path:
+                updates["project_path"] = normalized_path
+            if current_task:
+                updates["current_task"] = current_task[:200]
+            if sess.status == "offline":
+                updates["status"] = "running"
+            sess = self.store.update_session(sess.session_id, **updates) or sess
+            if alias.strip():
+                self.store.set_alias(sess.session_id, alias.strip())
+                sess = self.store.get_session(sess.session_id) or sess
+
+            self._conn_sessions[conn_key] = sess.session_id
+            self._owned_sessions.add(sess.session_id)
+            if sess.project_path and not _is_generic_path(sess.project_path):
+                self._path_sessions[sess.project_path] = sess.session_id
+            self._ensure_heartbeat_running()
+            return sess
+
+        # 2. Create a genuinely new session
+        self.store.refresh_liveness(self.settings.stale_session_seconds)
         mcp_client_name, root_path = await self._inspect_mcp_context(ctx)
-        client_type = detect_client_type(self.settings, mcp_client_name)
-        if project_path:
-            resolved_path = str(Path(project_path).expanduser().resolve())
+        parent_proc = _detect_parent_process_name()
+        client_type = detect_client_type(
+            self.settings, mcp_client_name, parent_process=parent_proc
+        )
+        if normalized_path:
+            resolved_path = normalized_path
         elif root_path:
             resolved_path = root_path
         else:
             resolved_path = _default_cwd()
 
         if explicit_name.strip():
-            session_id = sanitize_slug(explicit_name, fallback="session", max_len=40)
-        elif self.settings.session_id:
-            session_id = self.settings.session_id
+            new_sid = sanitize_slug(explicit_name, fallback="session", max_len=40)
+        elif self.settings.session_id and self.settings.session_id not in self._owned_sessions:
+            new_sid = self.settings.session_id
         else:
-            session_id = generate_session_id(_client_prefix(client_type), resolved_path)
+            new_sid = generate_session_id(_client_prefix(client_type), resolved_path)
+
+        meta: dict[str, Any] = {}
+        if mcp_client_name:
+            meta["mcp_client_name"] = mcp_client_name
+        if parent_proc:
+            meta["parent_process"] = parent_proc[:200]
 
         session = self.store.upsert_session(
-            session_id,
+            new_sid,
             client_type=client_type,
             project_path=resolved_path,
             chat_id=self.settings.primary_chat_id,
@@ -273,9 +467,12 @@ class ServerRuntime:
             status="running",
             current_task=current_task[:200] if current_task else "",
             alias=alias.strip() or None,
-            metadata={"mcp_client_name": mcp_client_name} if mcp_client_name else None,
+            metadata=meta or None,
         )
         self._conn_sessions[conn_key] = session.session_id
+        self._owned_sessions.add(session.session_id)
+        if session.project_path and not _is_generic_path(session.project_path):
+            self._path_sessions[session.project_path] = session.session_id
         self._ensure_heartbeat_running()
 
         if announce and self.settings.bot_token and self.settings.primary_chat_id:
@@ -317,7 +514,7 @@ class ServerRuntime:
         try:
             while True:
                 await asyncio.sleep(self.settings.heartbeat_interval)
-                for sid in list(self._conn_sessions.values()):
+                for sid in list(self._owned_sessions):
                     try:
                         self.store.heartbeat(sid, pid=os.getpid())
                     except Exception:
@@ -332,12 +529,14 @@ class ServerRuntime:
                 await self._heartbeat_task
             except asyncio.CancelledError:
                 pass
-        for sid in list(self._conn_sessions.values()):
+        for sid in list(self._owned_sessions):
             try:
                 self.store.mark_offline(sid)
             except Exception:
                 pass
         self._conn_sessions.clear()
+        self._path_sessions.clear()
+        self._owned_sessions.clear()
 
     async def wait_for_reply(
         self,
@@ -435,12 +634,14 @@ def create_mcp_server(
     settings: Settings | None = None,
     store: StateStore | None = None,
     api: TelegramClient | None = None,
+    *,
+    transport_mode: str = "stdio",
 ) -> tuple[MCPServer, ServerRuntime]:
     """Create and configure the pure Telegram MCP v2 server and its runtime state."""
     cfg = settings or load_settings()
     st = store or StateStore()
     tg_api = api or TelegramClient(cfg.bot_token, store=st)
-    runtime = ServerRuntime(cfg, st, tg_api)
+    runtime = ServerRuntime(cfg, st, tg_api, transport_mode=transport_mode)
 
     mcp = MCPServer(
         name="telegram",
@@ -462,9 +663,15 @@ def create_mcp_server(
         description=(
             "Register or update this session's identity, friendly alias, and actual workspace directory "
             "(strongly recommended when running inside Desktop Apps like Antigravity App or Claude Desktop "
-            "whose process cwd may be `/` or `$HOME`). Also returns any already-queued user instructions."
+            "whose process cwd may be `/` or `$HOME`). Idempotent: calling again for the same workspace "
+            "updates the session in place without creating duplicates."
         ),
-        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         structured_output=False,
     )
     async def telegram_register_session(
@@ -472,6 +679,7 @@ def create_mcp_server(
         session_name: str = "",
         alias: str = "",
         current_task: str = "",
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -481,18 +689,21 @@ def create_mcp_server(
 
         sess = await runtime.ensure_session(
             ctx,
+            session_id=session_id,
             explicit_name=session_name,
             project_path=project_path,
             current_task=current_task,
             alias=alias,
             announce=True,
+            explicit_register=True,
         )
         pending = st.peek_inbox(sess.session_id, limit=5)
         lines = [
             f"Session registered: {sess.display_name}",
+            f"- session_id: {sess.session_id}",
             f"- client_type: {sess.client_type}",
             f"- project_path: {sess.project_path or '(unset)'}",
-            f"- recommended_wait_chunk_sec: {cfg.get_default_wait_seconds(sess.is_desktop_client)}",
+            f"- recommended_wait_chunk_sec: {cfg.get_default_wait_seconds(sess.client_type)}",
             f"- pending_inbox_messages: {len(pending)}",
         ]
         if pending:
@@ -512,7 +723,12 @@ def create_mcp_server(
             "optionally with 1-6 clickable next-step action buttons. Automatically chunks long details and "
             "records message routing so the user can swipe-reply directly to this session."
         ),
-        annotations=ToolAnnotations(open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
         structured_output=False,
     )
     async def telegram_report(
@@ -521,6 +737,7 @@ def create_mcp_server(
         details: str = "",
         actions: list[ActionButton] | None = None,
         project_path: str = "",
+        session_id: str = "",
         silent: bool = False,
         ctx: Context | None = None,
     ) -> str:
@@ -530,7 +747,11 @@ def create_mcp_server(
             return f"Configuration error: {exc}"
 
         sess = await runtime.ensure_session(
-            ctx, project_path=project_path, current_task=summary[:140]
+            ctx,
+            session_id=session_id,
+            project_path=project_path,
+            current_task=summary[:140],
+            announce=False,
         )
         action_list = (actions or [])[:6]
 
@@ -591,7 +812,12 @@ def create_mcp_server(
             "while waiting and returns `[WAIT_CHUNK_TIMEOUT]` safely on short Desktop App windows so you can "
             "continue waiting via `telegram_wait` without re-sending the question."
         ),
-        annotations=ToolAnnotations(open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
         structured_output=False,
     )
     async def telegram_ask(
@@ -601,6 +827,7 @@ def create_mcp_server(
         details: str = "",
         timeout_seconds: int | None = None,
         project_path: str = "",
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -609,7 +836,11 @@ def create_mcp_server(
             return f"Configuration error: {exc}"
 
         sess = await runtime.ensure_session(
-            ctx, project_path=project_path, current_task=f"[{kind}] {question[:120]}"
+            ctx,
+            session_id=session_id,
+            project_path=project_path,
+            current_task=f"[{kind}] {question[:120]}",
+            announce=False,
         )
         question_id = f"q_{secrets.token_hex(5)}"
         opt_list = (options or [])[:6]
@@ -664,7 +895,7 @@ def create_mcp_server(
         wait_sec = (
             max(5, min(int(timeout_seconds), cfg.max_wait))
             if timeout_seconds is not None
-            else cfg.get_default_wait_seconds(sess.is_desktop_client)
+            else cfg.get_default_wait_seconds(sess.client_type)
         )
         reply, elapsed, interrupted = await runtime.wait_for_reply(
             sess,
@@ -679,7 +910,8 @@ def create_mcp_server(
             return (
                 f"[WAIT_CHUNK_TIMEOUT]\n"
                 f"No answer received within {int(elapsed)}s (question_id={question_id}).\n"
-                f"The question is still visible on the user's phone. Call `telegram_wait(mode='reply', timeout_seconds={wait_sec})` "
+                f"The question is still visible on the user's phone. Call "
+                f"`telegram_wait(mode='reply', session_id='{sess.session_id}', timeout_seconds={wait_sec})` "
                 f"to keep waiting WITHOUT re-sending the question."
             )
         return _format_received_message(reply, mode="reply")
@@ -696,7 +928,12 @@ def create_mcp_server(
             "keepalives, and returns `[WAIT_CHUNK_TIMEOUT]` cleanly on Desktop App windows so you can re-call "
             "`telegram_wait` seamlessly without losing state."
         ),
-        annotations=ToolAnnotations(open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
         structured_output=False,
     )
     async def telegram_wait(
@@ -704,6 +941,8 @@ def create_mcp_server(
         status_note: str = "",
         timeout_seconds: int | None = None,
         notify_waiting: bool = False,
+        project_path: str = "",
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -711,7 +950,13 @@ def create_mcp_server(
         except ValueError as exc:
             return f"Configuration error: {exc}"
 
-        sess = await runtime.ensure_session(ctx, current_task=status_note[:140])
+        sess = await runtime.ensure_session(
+            ctx,
+            session_id=session_id,
+            project_path=project_path,
+            current_task=status_note[:140],
+            announce=not notify_waiting,
+        )
 
         if notify_waiting:
             try:
@@ -736,7 +981,7 @@ def create_mcp_server(
         wait_sec = (
             max(5, min(int(timeout_seconds), cfg.max_wait))
             if timeout_seconds is not None
-            else cfg.get_default_wait_seconds(sess.is_desktop_client)
+            else cfg.get_default_wait_seconds(sess.client_type)
         )
         reply, elapsed, interrupted = await runtime.wait_for_reply(
             sess,
@@ -754,7 +999,8 @@ def create_mcp_server(
                 f"[WAIT_CHUNK_TIMEOUT]\n"
                 f"No Telegram message received within {int(elapsed)}s.\n"
                 f"To keep remote-control mode active seamlessly, immediately call "
-                f"`telegram_wait(mode='{mode}', timeout_seconds={wait_sec})` without sending duplicate notifications."
+                f"`telegram_wait(mode='{mode}', session_id='{sess.session_id}', timeout_seconds={wait_sec})` "
+                f"without sending duplicate notifications."
             )
         return _format_received_message(reply, mode=mode)
 
@@ -768,12 +1014,17 @@ def create_mcp_server(
             "Immediately check if the user has sent any queued instructions, hints, or stop commands "
             "from Telegram without blocking. Ideal to call between steps during long autonomous tasks."
         ),
-        annotations=ToolAnnotations(read_only_hint=False, open_world_hint=False),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            open_world_hint=False,
+        ),
         structured_output=False,
     )
     async def telegram_check_inbox(
         consume: bool = True,
         limit: int = 5,
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -781,7 +1032,7 @@ def create_mcp_server(
         except ValueError as exc:
             return f"Configuration error: {exc}"
 
-        sess = await runtime.ensure_session(ctx, announce=False)
+        sess = await runtime.ensure_session(ctx, session_id=session_id, announce=False)
         max_items = max(1, min(limit, 20))
         items: list[InboxMessage] = []
         if consume:
@@ -814,13 +1065,19 @@ def create_mcp_server(
             "Send a syntax-highlighted code snippet or git diff to Telegram. "
             "Automatically uploads as a downloadable file if the snippet exceeds Telegram's message limit."
         ),
-        annotations=ToolAnnotations(open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
         structured_output=False,
     )
     async def telegram_send_code(
         code: str,
         language: str = "",
         caption: str = "",
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -831,7 +1088,7 @@ def create_mcp_server(
         if not code.strip():
             return "Error: code must not be empty."
 
-        sess = await runtime.ensure_session(ctx)
+        sess = await runtime.ensure_session(ctx, session_id=session_id, announce=False)
         try:
             await tg_api.send_code(
                 sess.chat_id,
@@ -857,13 +1114,19 @@ def create_mcp_server(
             "inline photos (unless `as_document=true`); other files are sent as downloadable attachments. "
             "Relative paths are resolved against the session's `project_path`."
         ),
-        annotations=ToolAnnotations(open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
         structured_output=False,
     )
     async def telegram_send_file(
         file_path: str,
         caption: str = "",
         as_document: bool = False,
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -871,7 +1134,7 @@ def create_mcp_server(
         except ValueError as exc:
             return f"Configuration error: {exc}"
 
-        sess = await runtime.ensure_session(ctx)
+        sess = await runtime.ensure_session(ctx, session_id=session_id, announce=False)
         raw = Path(file_path).expanduser()
         target = raw if raw.is_absolute() else (Path(sess.project_path or os.getcwd()) / raw)
         target = target.resolve()
@@ -905,7 +1168,12 @@ def create_mcp_server(
             "Inspect and optionally send current session metadata, token usage, uptime, host environment, "
             "and a read-only list of other active MCP sessions to Telegram."
         ),
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         structured_output=False,
     )
     async def telegram_session_info(
@@ -913,6 +1181,7 @@ def create_mcp_server(
         token_total: int = 0,
         send_to_telegram: bool = True,
         include_peers: bool = True,
+        session_id: str = "",
         ctx: Context | None = None,
     ) -> str:
         try:
@@ -920,7 +1189,7 @@ def create_mcp_server(
         except ValueError as exc:
             return f"Configuration error: {exc}"
 
-        sess = await runtime.ensure_session(ctx)
+        sess = await runtime.ensure_session(ctx, session_id=session_id, announce=False)
         st.refresh_liveness(cfg.stale_session_seconds)
         uptime_s = max(0, int(time.time() - sess.created_at))
         pending = st.count_pending(sess.session_id)
@@ -977,6 +1246,7 @@ def create_mcp_server(
         @mcp.tool(
             name="telegram_notify_with_actions",
             description="[Legacy alias] Forwarded to `telegram_report`.",
+            annotations=ToolAnnotations(destructive_hint=False, open_world_hint=True),
             structured_output=False,
         )
         async def legacy_notify_with_actions(
@@ -996,6 +1266,7 @@ def create_mcp_server(
         @mcp.tool(
             name="telegram_unattended_mode",
             description="[Legacy alias] Forwarded to `telegram_wait(mode='unattended')`.",
+            annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False),
             structured_output=False,
         )
         async def legacy_unattended_mode(
@@ -1008,43 +1279,56 @@ def create_mcp_server(
             )
 
     # ------------------------------------------------------------------
-    # MCP Prompts & Resource
+    # MCP Prompt (`/tgbot`) & Resource
     # ------------------------------------------------------------------
-    def _build_remote_control_prompt(task: str = "") -> str:
-        task_line = (
-            f"Start by executing this task:\n{task.strip()}\n"
-            if task.strip()
-            else (
-                "Immediately call `telegram_report(event='info', summary='✅ 会话已接入 Telegram 远程控制，随时可发指令', "
-                "actions=[...])` with 2-3 helpful workspace starter buttons.\n"
-            )
-        )
-        return (
-            "Enter Telegram Remote Control Mode:\n"
-            "1. Call `telegram_register_session` with this workspace's absolute `project_path`.\n"
-            f"2. {task_line}"
-            "3. When you need user approval or a decision, use `telegram_ask`.\n"
-            "4. When a step completes, report clearly using `telegram_report` (with 2-4 suggested action buttons).\n"
-            "5. Immediately call `telegram_wait(mode='unattended')` to receive the next instruction from Telegram.\n"
-            "6. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, call `telegram_wait` again silently without re-reporting.\n"
-            "7. Repeat until `[EXIT_REMOTE_MODE]` is received."
-        )
-
     @mcp.prompt(
         name="tgbot",
         title="Start Telegram Remote Control (/tgbot)",
-        description="One-command shortcut to connect this session to Telegram remote control.",
+        description="Connect this session to Telegram remote control (use `once <task>` for non-blocking report-only mode).",
     )
     def prompt_tgbot(task: str = "") -> str:
-        return _build_remote_control_prompt(task)
+        cleaned = task.strip()
+        one_shot = False
+        for prefix in ("once ", "report ", "notify "):
+            if cleaned.lower().startswith(prefix):
+                cleaned = cleaned[len(prefix) :].strip()
+                one_shot = True
+                break
 
-    @mcp.prompt(
-        name="remote_control",
-        title="Start Telegram Remote Control Mode",
-        description="Enter bidirectional Telegram remote-control loop for an optional initial task.",
-    )
-    def prompt_remote_control(task: str = "") -> str:
-        return _build_remote_control_prompt(task)
+        if one_shot:
+            return (
+                "Telegram One-Shot Report Mode (Non-Blocking):\n"
+                "1. Immediately call `telegram_register_session(project_path='<workspace absolute path>')`.\n"
+                f"2. Execute this task: {cleaned or 'Summarize current project status and git diff'}.\n"
+                "3. Send the result via `telegram_report(event='completed', summary=..., details=..., actions=[...])`.\n"
+                "4. STOP and return to normal local chat — DO NOT call `telegram_wait`."
+            )
+
+        if cleaned:
+            return (
+                "Enter Telegram Remote Control Mode immediately (do NOT spend turns inspecting MCP schemas first):\n"
+                "1. Call `telegram_register_session(project_path='<workspace absolute path>', current_task=...)`.\n"
+                f"2. Execute this task: {cleaned}\n"
+                "   - Use `telegram_ask` whenever you need user approval or a decision.\n"
+                "   - Call `telegram_check_inbox` occasionally during long work.\n"
+                "3. Report completion via `telegram_report(event='completed', summary=..., details=..., actions=[...])` with 2-4 next-step buttons.\n"
+                "4. Immediately call `telegram_wait(mode='unattended')` (reusing the same `session_id`) for the next mobile instruction.\n"
+                "5. On `[WAIT_CHUNK_TIMEOUT]`, call `telegram_wait(mode='unattended')` again silently without re-reporting.\n"
+                "6. Exit cleanly on `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]`."
+            )
+
+        return (
+            "Enter Telegram Remote Control Mode IMMEDIATELY (do NOT explore workspace files or read tool schemas first):\n"
+            "1. Call `telegram_register_session(project_path='<workspace absolute path>')`.\n"
+            "2. Immediately call `telegram_report(event='info', summary='✅ 会话已接入 Telegram 远程控制，随时可发指令', "
+            "actions=[{'emoji':'🔍','text':'概览项目结构','action':'简要介绍当前项目的目录结构与核心模块'}, "
+            "{'emoji':'📊','text':'查看 Git 状态','action':'查看当前 git status 和最近提交记录'}, "
+            "{'emoji':'🧪','text':'检查并运行测试','action':'检查项目测试配置并运行测试'}])`.\n"
+            "3. Immediately call `telegram_wait(mode='unattended')` (reusing the same `session_id`) to wait for mobile instructions.\n"
+            "4. When `[TELEGRAM_INSTRUCTION]` arrives, execute it, report via `telegram_report`, then call `telegram_wait(mode='unattended')` again.\n"
+            "5. On `[WAIT_CHUNK_TIMEOUT]`, silently call `telegram_wait(mode='unattended')` again without re-sending any report.\n"
+            "6. Exit cleanly on `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]`."
+        )
 
     @mcp.resource(
         "telegram://sessions",

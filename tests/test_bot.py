@@ -168,3 +168,17 @@ async def test_bot_sessions_dashboard_file_ls_clear_launch(tmp_path: Path):
     u_bad = _make_update()
     await hub.cmd_file(u_bad, _make_context(["../outside.txt"]))
     assert "安全限制" in u_bad.message.reply_text.call_args.args[0]
+
+    # /exit delivers 'exit' without removing session
+    u_exit = _make_update()
+    await hub.cmd_exit(u_exit, _make_context())
+    popped_exit = store.pop_inbox("codex-myapp-ab12")
+    assert popped_exit is not None and popped_exit.content == "exit"
+
+    # /close on live session delivers 'exit' and marks offline (keeps message readable!)
+    u_close = _make_update()
+    await hub.cmd_close(u_close, _make_context(["ab12"]))
+    assert store.get_session("codex-myapp-ab12").status == "offline"
+    popped_close = store.pop_inbox("codex-myapp-ab12")
+    assert popped_close is not None and popped_close.content == "exit"
+

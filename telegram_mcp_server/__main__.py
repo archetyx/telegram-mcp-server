@@ -30,7 +30,7 @@ async def run_mcp_server(
     cfg = settings or load_settings()
     store = StateStore()
     api = TelegramClient(cfg.bot_token, store=store)
-    mcp, runtime = create_mcp_server(cfg, store, api)
+    mcp, runtime = create_mcp_server(cfg, store, api, transport_mode=transport)
 
     stop_event = asyncio.Event()
     bot_task: asyncio.Task[None] | None = None

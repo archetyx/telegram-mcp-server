@@ -25,10 +25,10 @@ In 2026, Google (Antigravity Additional Terms Section 6), Anthropic (Claude Code
 
 ## Highlights of v2.0
 
-- **MCP 2.x Native (`MCPServer`)**: Supports both `stdio` and `streamable-http` transports, MCP `roots/list` workspace discovery, `client_info` fingerprinting, reusable `remote_control` prompt, and read-only `telegram://sessions` resource.
+- **MCP 2.x Native (`MCPServer`)**: Supports both `stdio` and `streamable-http` transports, MCP `roots/list` workspace discovery, `client_info` fingerprinting, one-command `tgbot` prompt, and read-only `telegram://sessions` resource.
 - **Built for Both Desktop Apps & CLIs**:
   - Collision-free session IDs (`agy-app-webapp-7f2c`, `claude-api-9a1e`, `codex-cli-4d8b`) + short aliases (`/rename`).
-  - **Desktop-safe chunked waiting** (50s default chunks on Desktop Apps) + **15s MCP progress heartbeats** so strict client tool timeouts never kill remote sessions.
+  - **Adaptive chunked waiting** (180s on coding Desktop Apps like Antigravity App / Codex App, 50s on Claude Desktop, 3600s on CLIs) + **15s MCP progress heartbeats** so client tool timeouts never kill remote sessions.
   - Explicit `telegram_register_session(project_path=...)` so Desktop Apps launched from `/` or `$HOME` always bind to the real workspace.
 - **SQLite WAL Multi-Process Store + Resilient Leader Failover**:
   - Replaces legacy JSON files with ACID SQLite WAL (`~/.telegram-mcp/state.db`), cross-platform atomic OS file locks (`flock` / `msvcrt`), and automatic standby takeover within 2.5s.
@@ -78,6 +78,7 @@ Detects and configures:
 After restarting Antigravity, Claude Code, or Codex, simply type:
 - **`/tgbot`** — registers the current workspace, sends a ready card with starter buttons to Telegram, and enters the unattended remote loop.
 - **`/tgbot <your task>`** — registers the workspace, executes the task, reports results with action buttons, and waits for your next mobile instruction.
+- **`/tgbot once <your task>`** — non-blocking mode: executes the task, sends the report to Telegram, and immediately returns control to your desktop chat without entering `telegram_wait`.
 
 ### 4. Optional Dedicated Hub Daemon & Diagnostics
 
@@ -114,6 +115,7 @@ telegram-mcp-server doctor
 - `/to <id|alias> [message]` — Send instruction & switch active session (supports alias or unique prefix/suffix)
 - `/status [id]` — Detailed session state, PID, queue depth & last report
 - `/rename [id] <alias>` — Assign a short friendly alias
+- `/exit [id]` — Exit remote wait mode gracefully and release your desktop chat
 - `/stop [id]` / `/clear [id]` / `/close <id>` — Signal stop, clear inbox queue, or close session
 - `/ls [id] [subpath]` / `/file [id] <path> [download]` — Sandboxed workspace browser & file viewer
 - `/launch` — ToS-safe manual launch tips for Antigravity, Claude Code & Codex

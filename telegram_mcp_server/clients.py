@@ -398,17 +398,19 @@ def configure_codex(
 
 DEFAULT_TGBOT_SKILL = """---
 name: tgbot
-description: Activate Telegram Remote Control Mode (/tgbot [optional task]). Registers the current workspace, executes any requested task, sends structured reports with clickable action buttons to Telegram, and loops via telegram_wait for mobile instructions.
+description: Activate Telegram Remote Control Mode (/tgbot [optional task] or /tgbot once <task>). Connects immediately without extra exploration, reports with clickable buttons, and optionally loops via telegram_wait.
 ---
 
 # `/tgbot` — Telegram Remote Control Mode
 
+Act immediately (do NOT explore files or inspect tool schemas first):
 1. Immediately call `telegram_register_session(project_path="<current workspace absolute path>")`.
-2. If the user gave a task after `/tgbot`: execute it (using `telegram_ask` for decisions/approvals and `telegram_check_inbox` mid-flight), then report via `telegram_report(event="completed", summary=..., details=..., actions=[...])`.
-3. If the user typed `/tgbot` with no task: immediately call `telegram_report(event="info", summary="✅ 会话已接入 Telegram 远程控制，随时可发指令", actions=[...])` with 2-3 workspace-relevant starter buttons.
-4. Immediately enter `telegram_wait(mode="unattended")`.
-5. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, do NOT re-send any report — silently call `telegram_wait(mode="unattended")` again.
-6. Exit cleanly when `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]` is received.
+2. If the user prefixed with `once` / `report` (e.g. `/tgbot once <task>`): execute the task, call `telegram_report(...)`, and STOP without calling `telegram_wait`.
+3. If the user gave a task after `/tgbot`: execute it (using `telegram_ask` for decisions/approvals and `telegram_check_inbox` mid-flight), then report via `telegram_report(event="completed", summary=..., details=..., actions=[...])`.
+4. If the user typed `/tgbot` with no task: immediately call `telegram_report(event="info", summary="✅ 会话已接入 Telegram 远程控制，随时可发指令", actions=[...])` with 2-3 starter buttons.
+5. Immediately enter `telegram_wait(mode="unattended")`.
+6. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, do NOT re-send any report — silently call `telegram_wait(mode="unattended")` again.
+7. Exit cleanly when `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]` is received.
 """
 
 

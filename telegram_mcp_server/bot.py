@@ -301,8 +301,9 @@ class TelegramBotHub:
             "• /status [id] — 查看会话详情、队列与运行状态\n"
             "• /rename [id] &lt;别名&gt; — 为会话设置简短别名\n"
             "• /stop [id] — 向会话发送中断/停止指令\n"
+            "• /exit [id] — 退出远程等待模式并释放桌面端主线程\n"
             "• /clear [id] — 清空该会话未读收件箱队列\n"
-            "• /close &lt;id&gt; — 发送退出指令并移除会话\n\n"
+            "• /close &lt;id&gt; — 发送退出指令并关闭会话\n\n"
             "<b>📁 工作区浏览</b>\n"
             "• /ls [id] [子目录] — 浏览项目目录\n"
             "• /file [id] &lt;路径&gt; [download] — 查看或下载项目文件\n"
@@ -490,6 +491,22 @@ class TelegramBotHub:
             parse_mode=ParseMode.HTML,
         )
 
+    async def cmd_exit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Gracefully exit unattended remote-control wait mode without removing the session."""
+        if not self._is_authorized(update):
+            return
+        query = context.args[0] if context.args else None
+        sess = self._resolve_target_or_active(update, query)
+        if not sess:
+            await update.message.reply_text("❌ 未找到目标会话。用法: /exit [session_id]")
+            return
+
+        self.store.enqueue_message(sess.session_id, "exit", msg_type="system")
+        await update.message.reply_text(
+            f"🚪 已向 <b>{escape_html(sess.short_name)}</b> 发送退出远程等待指令，桌面端主线程将在 1 秒内释放。",
+            parse_mode=ParseMode.HTML,
+        )
+
     async def cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
             return
@@ -506,11 +523,17 @@ class TelegramBotHub:
 
         if sess.is_live:
             self.store.enqueue_message(sess.session_id, "exit", msg_type="system")
-        self.store.delete_session(sess.session_id)
-        await update.message.reply_text(
-            f"🗑️ 已发送退出信号并移除会话 <code>{escape_html(sess.display_name)}</code>",
-            parse_mode=ParseMode.HTML,
-        )
+            self.store.mark_offline(sess.session_id)
+            await update.message.reply_text(
+                f"🗑️ 已向 <code>{escape_html(sess.display_name)}</code> 发送退出信号并标记离线（稍后可点 🧹 清理离线会话）。",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            self.store.delete_session(sess.session_id)
+            await update.message.reply_text(
+                f"🗑️ 已移除离线会话 <code>{escape_html(sess.display_name)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
@@ -907,10 +930,14 @@ class TelegramBotHub:
             sess = self.store.get_session(sid)
             if sess and sess.is_live:
                 self.store.enqueue_message(sid, "exit", msg_type="system")
-            self.store.delete_session(sid)
+                self.store.mark_offline(sid)
+                note = f"🗑️ 已向 <code>{escape_html(sid)}</code> 发送退出信号并标记离线"
+            else:
+                self.store.delete_session(sid)
+                note = f"🗑️ 已移除会话 <code>{escape_html(sid)}</code>"
             text, kb = self._render_sessions_dashboard(uid)
             await query.edit_message_text(
-                f"🗑️ 已关闭会话 <code>{escape_html(sid)}</code>\n\n{text}",
+                f"{note}\n\n{text}",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
@@ -1010,6 +1037,7 @@ class TelegramBotHub:
         app.add_handler(CommandHandler("cancel", self.cmd_cancel))
         app.add_handler(CommandHandler("rename", self.cmd_rename))
         app.add_handler(CommandHandler("stop", self.cmd_stop))
+        app.add_handler(CommandHandler("exit", self.cmd_exit))
         app.add_handler(CommandHandler("clear", self.cmd_clear))
         app.add_handler(CommandHandler(["close", "delete"], self.cmd_close))
         app.add_handler(CommandHandler("ls", self.cmd_ls))
@@ -1028,6 +1056,7 @@ class TelegramBotHub:
             BotCommand("use", "锁定/切换当前对话会话"),
             BotCommand("to", "向指定会话发送指令"),
             BotCommand("status", "查看会话详情与队列状态"),
+            BotCommand("exit", "退出远程等待模式并释放桌面端"),
             BotCommand("stop", "向会话发送停止指令"),
             BotCommand("clear", "清空会话未读队列"),
             BotCommand("rename", "给会话起个简短别名"),

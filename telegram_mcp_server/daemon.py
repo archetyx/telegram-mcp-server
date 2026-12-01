@@ -182,7 +182,7 @@ async def run_daemon_foreground(
 
     runtime = None
     if with_http:
-        mcp, runtime = create_mcp_server(cfg, store, api)
+        mcp, runtime = create_mcp_server(cfg, store, api, transport_mode="http")
         logger.info("Starting shared MCP Streamable HTTP server at http://%s:%d/mcp", host, port)
         tasks.append(
             asyncio.create_task(

@@ -19,20 +19,45 @@ def _extract_text(result) -> str:
     return "\n".join(getattr(c, "text", "") for c in result.content)
 
 
-def test_detect_client_type():
+def test_detect_client_type_and_wait_chunks():
     base = Settings()
-    assert detect_client_type(base, "Antigravity Desktop") == "antigravity-app"
-    assert detect_client_type(base, "agy-cli") == "antigravity-cli"
-    assert detect_client_type(base, "claude-ai") == "claude-desktop"
-    assert detect_client_type(base, "claude-code") == "claude-code"
-    assert detect_client_type(base, "codex-cli") == "codex-cli"
-    assert detect_client_type(base, "Codex Desktop App") == "codex-app"
+    # Explicit names (with non-root cwd and empty parent so host OS doesn't interfere)
+    assert detect_client_type(base, "Antigravity Desktop", parent_process="", cwd="/proj") == "antigravity-app"
+    assert detect_client_type(base, "antigravity", parent_process="", cwd="/proj") == "antigravity-app"
+    assert (
+        detect_client_type(
+            base,
+            "antigravity",
+            parent_process="/Applications/Antigravity.app/Contents/MacOS/language_server_macos_arm",
+            cwd="/",
+            system="Darwin",
+        )
+        == "antigravity-app"
+    )
+    assert (
+        detect_client_type(base, "agy", parent_process="", cwd="/", system="Darwin")
+        == "antigravity-app"
+    )
+    assert detect_client_type(base, "agy-cli", parent_process="", cwd="/proj", system="Linux") == "antigravity-cli"
+    assert detect_client_type(base, "claude-ai", parent_process="", cwd="/proj") == "claude-desktop"
+    assert detect_client_type(base, "claude-code", parent_process="", cwd="/proj") == "claude-code"
+    assert detect_client_type(base, "codex-cli", parent_process="", cwd="/proj") == "codex-cli"
+    assert detect_client_type(base, "Codex Desktop App", parent_process="", cwd="/proj") == "codex-app"
     assert detect_client_type(Settings(client_hint="antigravity-app"), "unknown") == "antigravity-app"
+
+    # Wait chunk defaults by client surface
+    assert base.get_default_wait_seconds("antigravity-app") == 180
+    assert base.get_default_wait_seconds("codex-app") == 180
+    assert base.get_default_wait_seconds("claude-desktop") == 50
+    assert base.get_default_wait_seconds("antigravity-cli") == 3600
+    assert base.get_default_wait_seconds("claude-code") == 3600
 
 
 async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     proj = tmp_path / "proj-alpha"
     proj.mkdir()
+    proj2 = tmp_path / "proj-beta"
+    proj2.mkdir()
     sample_file = proj / "hello.txt"
     sample_file.write_text("hello world", encoding="utf-8")
 
@@ -52,7 +77,7 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     api.send_code = AsyncMock(return_value=12)
     api.send_file = AsyncMock(return_value=13)
 
-    mcp, runtime = create_mcp_server(settings, store, api)
+    mcp, runtime = create_mcp_server(settings, store, api, transport_mode="stdio")
 
     tools = await mcp.list_tools()
     tool_names = {t.name for t in tools}
@@ -66,9 +91,18 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
         "telegram_send_file",
         "telegram_session_info",
     }
+    # Every tool must explicitly declare destructive_hint=False
+    for t in tools:
+        assert t.annotations is not None
+        assert t.annotations.destructive_hint is False
 
     prompts = await mcp.list_prompts()
-    assert any(p.name == "remote_control" for p in prompts)
+    assert [p.name for p in prompts] == ["tgbot"]
+
+    # Check non-blocking `/tgbot once <task>` prompt
+    once_prompt = await mcp.get_prompt("tgbot", {"task": "once check git status"})
+    assert "DO NOT call `telegram_wait`" in once_prompt.messages[0].content.text
+
     resources = await mcp.list_resources()
     assert any(str(r.uri) == "telegram://sessions" for r in resources)
 
@@ -79,9 +113,16 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     )
     txt = _extract_text(res)
     assert "alpha (agy-alpha-01)" in txt
-    assert "recommended_wait_chunk_sec: 50" in txt  # Desktop-safe chunk default!
+    assert "- session_id: agy-alpha-01" in txt
+    assert "recommended_wait_chunk_sec: 180" in txt  # Coding Desktop App 3-min chunk!
+    assert api.send_message.await_count == 1  # Single silent registration notice
 
-    # 2. Report with dynamic action buttons -> actions stored in SQLite
+    # Calling register_session again for the SAME workspace updates in place (no duplicate notice!)
+    await mcp.call_tool("telegram_register_session", {"project_path": str(proj), "current_task": "Updated"})
+    assert len(store.list_sessions(include_offline=True)) == 1
+    assert api.send_message.await_count == 1
+
+    # 2. Report with dynamic action buttons -> actions stored in SQLite (no extra registration notice!)
     rep = await mcp.call_tool(
         "telegram_report",
         {
@@ -93,6 +134,7 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     )
     assert "buttons=1" in _extract_text(rep)
     api.send_messages.assert_awaited()
+    assert api.send_message.await_count == 1
 
     # 3. Atomic telegram_ask -> concurrent reply wakes it immediately
     async def simulate_user_reply():
@@ -137,6 +179,16 @@ async def test_mcp_server_tools_prompts_and_resources(tmp_path: Path):
     assert parsed_info["session"]["session_id"] == "agy-alpha-01"
     assert parsed_info["peer_count"] == 1
 
+    # 7. Explicit registration of a SECOND distinct workspace on shared stdio creates an isolated session
+    res2 = await mcp.call_tool("telegram_register_session", {"project_path": str(proj2)})
+    assert "proj-beta" in _extract_text(res2)
+    assert len(runtime._owned_sessions) == 2
+
+    # Passing project_path of proj1 routes back to agy-alpha-01 without creating a 3rd session!
+    res1_again = await mcp.call_tool("telegram_register_session", {"project_path": str(proj)})
+    assert "agy-alpha-01" in _extract_text(res1_again)
+    assert len(runtime._owned_sessions) == 2
+
     await runtime.shutdown()
     assert store.get_session("agy-alpha-01").status == "offline"
 
@@ -167,17 +219,29 @@ async def test_wait_chunk_timeout_message(tmp_path: Path):
     await runtime.shutdown()
 
 
-async def test_real_stdio_mcp_handshake_and_client_detection(tmp_path: Path):
-    """Spawn the real CLI over stdio and verify MCP 2.x handshake + pure 8-tool surface."""
+async def test_real_stdio_mcp_single_session_across_multiple_tool_calls(tmp_path: Path):
+    """End-to-end stdio regression test for mcp>=2.0 per-request ctx.session churn.
+
+    Verifies that sequential tool calls over ONE real stdio connection (register ->
+    session_info -> check_inbox -> register again -> wait) stay bound to ONE single
+    session with `client_type='antigravity-app'` and preserved `project_path`, and
+    that inbound messages delivered to that session wake `telegram_wait` immediately.
+    """
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     from mcp.types import Implementation
 
+    proj = tmp_path / "my-workspace"
+    proj.mkdir()
+
     env = dict(os.environ)
     env["TELEGRAM_MCP_HOME"] = str(tmp_path)
-    env["TELEGRAM_BOT_TOKEN"] = ""
-    env["TELEGRAM_CHAT_ID"] = ""
+    env["TELEGRAM_BOT_TOKEN"] = "123456:fake-token-for-local-test"
+    env["TELEGRAM_CHAT_ID"] = "7021932416"
+    env["TELEGRAM_LOCAL_POLL_MIN"] = "0.05"
+    env["TELEGRAM_LOCAL_POLL_MAX"] = "0.1"
     env.pop("TELEGRAM_CLIENT", None)
+    env.pop("TELEGRAM_SESSION", None)
 
     params = StdioServerParameters(
         command=sys.executable,
@@ -188,27 +252,57 @@ async def test_real_stdio_mcp_handshake_and_client_detection(tmp_path: Path):
         async with ClientSession(
             read,
             write,
-            client_info=Implementation(name="Antigravity Desktop App", version="2.0.0"),
+            client_info=Implementation(name="antigravity", version="2.0.0"),
         ) as session:
             init = await session.initialize()
             assert init.server_info.name == "telegram"
             assert init.server_info.version == "2.0.0"
-            assert init.instructions
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
             assert len(names) == 8
-            assert "telegram_report" in names
-            assert "telegram_ask" in names
-            assert "telegram_wait" in names
             assert "telegram_manage_sessions" not in names
 
             prompts = await session.list_prompts()
-            prompt_names = {p.name for p in prompts.prompts}
-            assert {"tgbot", "remote_control"}.issubset(prompt_names)
+            assert [p.name for p in prompts.prompts] == ["tgbot"]
 
-            resources = await session.list_resources()
-            assert any(str(r.uri) == "telegram://sessions" for r in resources.resources)
+            # Call 1: register workspace (announcement HTTP fails harmlessly against fake token, session persists)
+            r1 = await session.call_tool(
+                "telegram_register_session",
+                {"project_path": str(proj), "alias": "myws"},
+            )
+            t1 = _extract_text(r1)
+            assert "client_type: antigravity-app" in t1
+            assert "recommended_wait_chunk_sec: 180" in t1
 
+            # Call 2: telegram_session_info (no project_path passed!)
+            r2 = await session.call_tool("telegram_session_info", {"send_to_telegram": False})
+            info = json.loads(_extract_text(r2))
+            sid = info["session"]["session_id"]
+            assert info["session"]["client_type"] == "antigravity-app"
+            assert info["session"]["project_path"] == str(proj.resolve())
+            assert info["peer_count"] == 0
+
+            # Call 3: telegram_check_inbox (must stay on same session!)
+            r3 = await session.call_tool("telegram_check_inbox", {"consume": True})
+            assert "[INBOX_EMPTY]" in _extract_text(r3)
+            assert sid in _extract_text(r3)
+
+            # Call 4: verify ONLY ONE session exists in SQLite state store!
             res = await session.read_resource("telegram://sessions")
-            assert json.loads(res.contents[0].text) == []
+            all_sessions = json.loads(res.contents[0].text)
+            assert len(all_sessions) == 1
+            assert all_sessions[0]["session_id"] == sid
+
+            # Call 5: enqueue reply via shared StateStore -> telegram_wait (without session_id!) wakes up!
+            store = StateStore(tmp_path / "state.db")
+            store.enqueue_message(sid, "查看项目结构")
+            r5 = await session.call_tool(
+                "telegram_wait", {"mode": "unattended", "timeout_seconds": 5}
+            )
+            t5 = _extract_text(r5)
+            assert "[TELEGRAM_INSTRUCTION]" in t5
+            assert "查看项目结构" in t5
+
+            # Still strictly ONE session after 5 consecutive MCP tool calls!
+            assert len(store.list_sessions(include_offline=True)) == 1
