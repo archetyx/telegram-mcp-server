@@ -32,11 +32,27 @@ class ClientStatus:
 
 
 def detect_server_launch_command() -> tuple[str, list[str]]:
-    """Determine best command + args to spawn `telegram-mcp-server`."""
-    if shutil.which("telegram-mcp-server"):
-        return "telegram-mcp-server", []
-    if shutil.which("uvx"):
-        return "uvx", ["telegram-mcp-server"]
+    """Determine best command + args to spawn `telegram-mcp-server`.
+
+    Uses an absolute binary path when found so GUI Desktop Apps (Antigravity,
+    Claude Desktop, Codex App on macOS/Windows) don't fail with ENOENT under a
+    minimal launchd/GUI PATH.
+    """
+    exe = shutil.which("telegram-mcp-server")
+    if exe:
+        return os.path.abspath(exe), []
+    local_bin = Path.home() / ".local" / "bin" / (
+        "telegram-mcp-server.exe" if os.name == "nt" else "telegram-mcp-server"
+    )
+    if local_bin.exists():
+        return str(local_bin), []
+    uvx = shutil.which("uvx")
+    if uvx:
+        return os.path.abspath(uvx), [
+            "--from",
+            "git+https://github.com/archetyx/telegram-mcp-server.git",
+            "telegram-mcp-server",
+        ]
     return sys.executable, ["-m", "telegram_mcp_server"]
 
 
@@ -431,15 +447,17 @@ def install_companion_skills(
 
 def format_quick_add_commands(bot_token: str = "<BOT_TOKEN>", chat_id: str = "<CHAT_ID>") -> str:
     """Return up-to-date 2026 CLI registration snippets for Antigravity, Claude Code, and Codex."""
+    cmd, args = detect_server_launch_command()
+    launch_str = " ".join([cmd, *args])
     return (
         "# Antigravity CLI & Desktop App (writes ~/.gemini/config/mcp_config.json):\n"
-        "agy mcp add telegram uvx telegram-mcp-server\n\n"
+        f"agy mcp add telegram {launch_str}\n\n"
         "# Claude Code CLI & Desktop App:\n"
         f"claude mcp add --transport stdio telegram "
         f"--env TELEGRAM_BOT_TOKEN={bot_token} --env TELEGRAM_CHAT_ID={chat_id} "
-        f"-- uvx telegram-mcp-server\n\n"
+        f"-- {launch_str}\n\n"
         "# Codex CLI & Desktop App:\n"
         f"codex mcp add telegram "
         f"--env TELEGRAM_BOT_TOKEN={bot_token} --env TELEGRAM_CHAT_ID={chat_id} "
-        f"-- uvx telegram-mcp-server"
+        f"-- {launch_str}"
     )

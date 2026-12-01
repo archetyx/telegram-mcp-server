@@ -12,12 +12,14 @@ echo -e "${BOLD}🚀 Telegram MCP Server v2.0 — Installer${NC}"
 echo "Supports: Antigravity App/CLI · Claude Code App/CLI · Claude Desktop · Codex App/CLI"
 echo ""
 
+REPO_SPEC="git+https://github.com/archetyx/telegram-mcp-server.git"
+
 if command -v uv >/dev/null 2>&1; then
-    echo -e "${GREEN}✅ Installing via uv tool...${NC}"
-    uv tool install --upgrade telegram-mcp-server
+    echo -e "${GREEN}✅ Installing v2.0 via uv tool...${NC}"
+    uv tool install --force "$REPO_SPEC"
 elif command -v python3 >/dev/null 2>&1; then
-    echo -e "${YELLOW}ℹ️  uv not found; installing via pip...${NC}"
-    python3 -m pip install --user --upgrade telegram-mcp-server
+    echo -e "${YELLOW}ℹ️  uv not found; installing v2.0 via pip...${NC}"
+    python3 -m pip install --user --upgrade "$REPO_SPEC"
 else
     echo -e "${RED}❌ Neither uv nor python3 found. Please install Python 3.10+ or uv first.${NC}"
     exit 1

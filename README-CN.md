@@ -53,14 +53,17 @@
 ### 1. 安装
 
 ```bash
-# 推荐：使用 uv
-uv tool install telegram-mcp-server
+# 推荐：使用 uv 直接安装最新 v2.0（GitHub）
+uv tool install --force git+https://github.com/archetyx/telegram-mcp-server.git
 
-# 从本仓库本地安装
-uv tool install .
-# 或 pip
-pip install -e .
+# 或使用 pip 从 GitHub 安装
+pip install --upgrade git+https://github.com/archetyx/telegram-mcp-server.git
+
+# 从本地克隆目录安装
+uv tool install --force .
 ```
+
+> ⚠️ 注意：PyPI 上若仍为旧版 `0.2.4`，请务必使用上方 GitHub 地址安装 `v2.0.0`，安装后运行 `telegram-mcp-server --version` 确认版本为 `v2.0.0`。
 
 ### 2. 一键交互配置（自动检测 6 大客户端）
 

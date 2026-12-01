@@ -48,10 +48,17 @@ In 2026, Google (Antigravity Additional Terms Section 6), Anthropic (Claude Code
 ### 1. Install
 
 ```bash
-uv tool install telegram-mcp-server
-# or from local checkout:
-uv tool install .
+# Recommended: install latest v2.0 directly from GitHub via uv
+uv tool install --force git+https://github.com/archetyx/telegram-mcp-server.git
+
+# Or via pip:
+pip install --upgrade git+https://github.com/archetyx/telegram-mcp-server.git
+
+# Or from a local checkout:
+uv tool install --force .
 ```
+
+> Note: verify you are running v2.0 with `telegram-mcp-server --version` (PyPI may still serve legacy `0.2.4` until `2.0.0` is published).
 
 ### 2. Guided Multi-Client Setup
 
