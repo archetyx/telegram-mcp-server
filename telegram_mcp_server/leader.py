@@ -25,6 +25,7 @@ class LeaderElector:
 
     def __init__(self, lock_path: Path | None = None):
         self.lock_path = Path(lock_path) if lock_path else get_lock_path()
+        self.meta_path = Path(f"{self.lock_path}.meta")
         self._fd: int | None = None
         self.is_leader: bool = False
 
@@ -40,7 +41,7 @@ class LeaderElector:
             if os.name == "nt":
                 import msvcrt
 
-                # Lock 1 byte from offset 0 non-blockingly
+                # Lock 1 byte at offset 0 non-blockingly
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
@@ -51,12 +52,17 @@ class LeaderElector:
             os.close(fd)
             return False
 
-        # Leadership acquired! Write metadata for diagnostics
+        # Leadership acquired! Write metadata starting at byte 1 (leaving byte 0 for Windows lock)
+        # and also mirror to unlocked sidecar so Windows readers never hit mandatory lock errors.
+        info = json.dumps({"pid": os.getpid(), "acquired_at": time.time()})
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             os.ftruncate(fd, 0)
-            info = json.dumps({"pid": os.getpid(), "acquired_at": time.time()})
-            os.write(fd, info.encode("utf-8"))
+            os.write(fd, (" " + info).encode("utf-8"))
+        except OSError:
+            pass
+        try:
+            self.meta_path.write_text(info, encoding="utf-8")
         except OSError:
             pass
 
@@ -65,11 +71,22 @@ class LeaderElector:
         return True
 
     def read_leader_info(self) -> dict[str, object] | None:
-        """Read current lock owner metadata for diagnostics."""
+        """Read current lock owner metadata for diagnostics (safe under Windows mandatory byte-0 lock)."""
+        if self.meta_path.exists():
+            try:
+                raw_meta = self.meta_path.read_text(encoding="utf-8").strip()
+                if raw_meta:
+                    data = json.loads(raw_meta)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
         if not self.lock_path.exists():
             return None
         try:
-            raw = self.lock_path.read_text(encoding="utf-8").strip()
+            with open(self.lock_path, "rb") as fh:
+                fh.seek(1)
+                raw = fh.read().decode("utf-8", errors="replace").strip()
             if not raw:
                 return None
             data = json.loads(raw)
@@ -85,6 +102,10 @@ class LeaderElector:
         fd = self._fd
         self._fd = None
         self.is_leader = False
+        try:
+            self.meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         try:
             if os.name == "nt":
                 import msvcrt
