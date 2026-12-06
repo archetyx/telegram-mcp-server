@@ -12,6 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
       - name: Verify Release Tag Matches Package Version
         if: github.event_name == 'release'
         env:
@@ -40,6 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
       - name: Build wheel and sdist
         run: uv build
       - name: Publish to PyPI (API Token or Trusted Publishing)

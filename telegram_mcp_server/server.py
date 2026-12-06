@@ -274,7 +274,7 @@ def detect_client_type(
     ):
         if any(k in combined for k in gui_markers) or mac_root_gui:
             return "antigravity-app"
-        if "cli" in combined or "agy" in raw:
+        if re.search(r"(?:^|[\s/_.-])cli(?:$|[\s/_.-])", combined) or "agy" in raw:
             return "antigravity-cli"
         if "antigravity" in raw:
             return "antigravity-app"
