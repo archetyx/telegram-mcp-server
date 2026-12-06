@@ -115,7 +115,9 @@ class TelegramBotHub:
     ):
         self.settings = settings
         self.store = store
-        self.api = api or TelegramClient(settings.bot_token, store=store)
+        self.api = api or TelegramClient(
+            settings.bot_token, store=store, proxy_url=settings.proxy_url
+        )
         self.media_group_window = media_group_window
         self._media_buffers: dict[str, dict[str, Any]] = {}
         self._media_tasks: dict[str, asyncio.Task[None]] = {}
@@ -205,7 +207,7 @@ class TelegramBotHub:
         if not all_sessions:
             text = (
                 "📭 <b>当前没有在线 MCP 会话</b>\n\n"
-                "请在官方客户端（Antigravity App/CLI、Claude Code App/CLI、Codex App/CLI）"
+                "请在官方客户端（Antigravity App/CLI、Claude Desktop、Claude Code CLI、Codex App/CLI）"
                 "中开启会话并输入 <code>/tgbot</code>，即可安全接入此面板。"
             )
             kb = InlineKeyboardMarkup(
@@ -411,7 +413,7 @@ class TelegramBotHub:
     def _launch_guide_html() -> str:
         return (
             "📖 <b>官方客户端一键接入指南（100% 纯 MCP · 个人私聊专属）</b>\n"
-            "支持 Antigravity App/CLI · Claude Code App/CLI · Codex App/CLI\n\n"
+            "支持 Antigravity App/IDE/CLI · Claude Desktop · Claude Code CLI · Codex\n\n"
             "• <b>单次汇报 + 中途拍板（不锁桌面）</b>:\n"
             "  输入 <code>/tgbot once 任务描述</code>\n\n"
             "• <b>连续移动远程交互模式</b>:\n"
@@ -430,7 +432,7 @@ class TelegramBotHub:
             return
         help_text = (
             "🤖 <b>Telegram MCP Server — 安全移动交互桥</b>\n"
-            "支持 Antigravity App/CLI · Claude Code App/CLI · Claude Desktop · Codex App/CLI\n"
+            "支持 Antigravity App/IDE/CLI · Claude Desktop · Claude Code CLI · Codex\n"
             "🛡️ <i>100% 官方 MCP · 强制个人 User ID 私聊绑定 · 敏感密钥防外泄</i>\n\n"
             "<b>🎛️ 会话控制</b>\n"
             "• /sessions (/s) — 交互式多会话面板（切换/详情/浏览文件）\n"
@@ -1397,7 +1399,12 @@ class TelegramBotHub:
             )
 
     def build_application(self) -> Application:
-        app = Application.builder().token(self.settings.bot_token).build()
+        builder = Application.builder().token(self.settings.bot_token)
+        if self.settings.proxy_url:
+            builder = builder.proxy(self.settings.proxy_url).get_updates_proxy(
+                self.settings.proxy_url
+            )
+        app = builder.build()
 
         app.add_handler(CommandHandler("start", self.cmd_help))
         app.add_handler(CommandHandler("help", self.cmd_help))

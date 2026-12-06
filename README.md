@@ -1,7 +1,8 @@
 # Telegram MCP Server
 
-A pure MCP 2.0 bridge connecting desktop AI coding sessions (**Antigravity**, **Claude Code**, **Claude Desktop**, **Codex**) with your private Telegram on mobile.
+A pure MCP 2.0 mobile bridge connecting desktop AI coding sessions with your private Telegram—built primarily for **Antigravity** (Desktop App / IDE / `agy` CLI, which currently has no mobile app), and also ideal for **Claude Code CLI**, **Claude Desktop**, and **Codex** users running custom or third-party API endpoints without official subscription mobile sync.
 
+[![CI](https://github.com/archetyx/telegram-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/archetyx/telegram-mcp-server/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/telegram-mcp-server?color=blue&label=PyPI)](https://pypi.org/project/telegram-mcp-server/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-2.0-purple)](https://modelcontextprotocol.io/)
@@ -102,16 +103,25 @@ flowchart LR
 
 ---
 
-## Configuration Reference
+## Configuration & Uninstall
 
-| Surface | User Config | Project Config |
+| Client | User Config | Project Config |
 | :--- | :--- | :--- |
-| **Antigravity (App / IDE / `agy`)** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
-| **Claude Code (CLI / App)** | `~/.claude.json` + `~/.claude/settings.json` | `.mcp.json` |
+| **Antigravity (Desktop App / IDE / `agy` CLI)** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
+| **Claude Code (`claude` CLI / IDE)** | `~/.claude.json` + `~/.claude/settings.json` | `.mcp.json` |
 | **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` *(macOS)*<br>`%APPDATA%\Claude\claude_desktop_config.json` *(Windows)* | — |
-| **Codex (App / `codex`)** | `~/.codex/config.toml` | `.codex/config.toml` |
+| **Codex (Desktop App / `codex` CLI)** | `~/.codex/config.toml` | `.codex/config.toml` |
 
-Optional overrides in `~/.telegram-mcp/config.json` or environment variables: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `TELEGRAM_WAIT_TIMEOUT` (default `86400`s on CLI/Apps, `50`s on Claude Desktop), `TELEGRAM_MCP_HOME`, `TELEGRAM_LEGACY_TOOLS`.
+Optional overrides (`~/.telegram-mcp/config.json` or env vars): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `TELEGRAM_PROXY` (e.g. `http://127.0.0.1:7890` for GUI apps behind firewalls/proxies), `TELEGRAM_WAIT_TIMEOUT` (default `86400`s on CLI/Apps, `50`s on Claude Desktop), `TELEGRAM_MCP_HOME`, `TELEGRAM_LEGACY_TOOLS`.
+
+### Uninstall
+
+Cleanly remove client MCP entries, `/tgbot` skills, and `~/.telegram-mcp` state before uninstalling the package:
+
+```bash
+telegram-mcp-server uninstall --purge
+uv tool uninstall telegram-mcp-server   # or: pip uninstall telegram-mcp-server
+```
 
 ## Development
 

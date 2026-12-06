@@ -28,8 +28,7 @@ CLIENT_BADGES: dict[str, tuple[str, str]] = {
     "antigravity-cli": ("⚡", "Agy CLI"),
     "antigravity-ide": ("🚀", "Antigravity IDE"),
     "claude-desktop": ("🟣", "Claude Desktop"),
-    "claude-code": ("🟣", "Claude Code"),
-    "claude-code-app": ("🟣", "Claude Code App"),
+    "claude-code": ("🟣", "Claude Code CLI"),
     "codex-app": ("🟢", "Codex App"),
     "codex-cli": ("🟢", "Codex CLI"),
 }
@@ -337,17 +336,21 @@ def format_question_html(
 
 
 class TelegramClient:
-    """Async Telegram Bot API helper with connection pooling, retries, and token-safe errors."""
+    """Async Telegram Bot API helper with connection pooling, proxy support, retries, and token-safe errors."""
 
-    def __init__(self, bot_token: str, store: StateStore | None = None):
+    def __init__(self, bot_token: str, store: StateStore | None = None, *, proxy_url: str = ""):
         self.bot_token = bot_token
         self.store = store
+        self.proxy_url = (proxy_url or "").strip()
         self.base_url = f"https://api.telegram.org/bot{bot_token}"
         self._client: httpx.AsyncClient | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=30.0)
+            kwargs: dict[str, Any] = {"timeout": 30.0}
+            if self.proxy_url:
+                kwargs["proxy"] = self.proxy_url
+            self._client = httpx.AsyncClient(**kwargs)
         return self._client
 
     async def aclose(self) -> None:

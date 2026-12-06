@@ -182,7 +182,7 @@ async def run_daemon_foreground(
     ensure_private_file(pid_file)
 
     store = StateStore()
-    api = TelegramClient(cfg.bot_token, store=store)
+    api = TelegramClient(cfg.bot_token, store=store, proxy_url=cfg.proxy_url)
     bot_hub = TelegramBotHub(cfg, store, api)
 
     stop_event = asyncio.Event()

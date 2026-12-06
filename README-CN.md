@@ -1,7 +1,8 @@
 # Telegram MCP Server
 
-连接桌面端 AI 编程工具（**Antigravity**、**Claude Code**、**Claude Desktop**、**Codex**）与个人私密 Telegram 的纯官方 MCP 2.0 移动交互桥。
+连接桌面 AI 编程会话与个人私密 Telegram 的纯官方 MCP 2.0 移动交互桥——主要面向**暂无官方移动端的 Antigravity 用户**（Desktop App / IDE / `agy` CLI），同时也非常适合**使用第三方/自建 API（无法使用官方订阅云端移动同步）的 Claude Code CLI、Claude Desktop 与 Codex 开发者**。
 
+[![CI](https://github.com/archetyx/telegram-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/archetyx/telegram-mcp-server/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/telegram-mcp-server?color=blue&label=PyPI)](https://pypi.org/project/telegram-mcp-server/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-2.0-purple)](https://modelcontextprotocol.io/)
@@ -102,16 +103,25 @@ flowchart LR
 
 ---
 
-## 客户端配置与环境变量
+## 配置参考与卸载清理
 
 | 客户端 | 全局配置路径 | 项目配置路径 |
 | :--- | :--- | :--- |
-| **Antigravity (App / IDE / `agy`)** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
-| **Claude Code (CLI / App)** | `~/.claude.json` + `~/.claude/settings.json` | `.mcp.json` |
+| **Antigravity (Desktop App / IDE / `agy` CLI)** | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` |
+| **Claude Code (`claude` CLI / IDE)** | `~/.claude.json` + `~/.claude/settings.json` | `.mcp.json` |
 | **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` *(macOS)*<br>`%APPDATA%\Claude\claude_desktop_config.json` *(Windows)* | — |
-| **Codex (App / `codex`)** | `~/.codex/config.toml` | `.codex/config.toml` |
+| **Codex (Desktop App / `codex` CLI)** | `~/.codex/config.toml` | `.codex/config.toml` |
 
-可选配置项（`~/.telegram-mcp/config.json` 或同名环境变量）：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_USER_ID`、`TELEGRAM_WAIT_TIMEOUT`（CLI/App 默认 `86400` 秒，Claude Desktop 默认 `50` 秒）、`TELEGRAM_MCP_HOME`、`TELEGRAM_LEGACY_TOOLS`。
+可选配置项（`~/.telegram-mcp/config.json` 或同名环境变量）：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_USER_ID`、`TELEGRAM_PROXY`（如 `http://127.0.0.1:7890`，解决桌面 GUI 客户端不继承终端代理问题）、`TELEGRAM_WAIT_TIMEOUT`（CLI/App 默认 `86400` 秒，Claude Desktop 默认 `50` 秒）、`TELEGRAM_MCP_HOME`、`TELEGRAM_LEGACY_TOOLS`。
+
+### 卸载清理
+
+卸载包前先运行 `uninstall` 自动移除各客户端 `mcp_config.json` 中的 `telegram` 条目、`/tgbot` Skill 及本地状态目录，避免客户端启动报 MCP 连接错误：
+
+```bash
+telegram-mcp-server uninstall --purge
+uv tool uninstall telegram-mcp-server   # 或: pip uninstall telegram-mcp-server
+```
 
 ## 本地开发
 

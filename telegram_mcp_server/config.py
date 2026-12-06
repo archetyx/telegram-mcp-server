@@ -129,6 +129,7 @@ class Settings:
     bot_token: str = ""
     chat_id: str = ""
     user_id: str = ""
+    proxy_url: str = ""
     allowed_chat_ids: tuple[str, ...] = ()
     allowed_user_ids: tuple[str, ...] = ()
     session_id: str | None = None
@@ -257,6 +258,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
     bot_token = (os.getenv("TELEGRAM_BOT_TOKEN") or file_cfg.get("bot_token") or "").strip()
     user_id = str(os.getenv("TELEGRAM_USER_ID") or file_cfg.get("user_id") or "").strip()
     chat_id = str(os.getenv("TELEGRAM_CHAT_ID") or file_cfg.get("chat_id") or "").strip()
+    proxy_url = str(os.getenv("TELEGRAM_PROXY") or file_cfg.get("proxy_url") or "").strip()
 
     allowed_chat_env = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
     allowed_user_env = os.getenv("TELEGRAM_ALLOWED_USER_IDS")
@@ -288,6 +290,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
         bot_token=bot_token,
         chat_id=chat_id,
         user_id=user_id,
+        proxy_url=proxy_url,
         allowed_chat_ids=allowed_chats,
         allowed_user_ids=allowed_users,
         session_id=(os.getenv("TELEGRAM_SESSION") or "").strip() or None,

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-06
+
+### Added & Improved
+- **Clean Uninstall Command (`telegram-mcp-server uninstall [--purge]`)**: Safely stops the background daemon, removes only the `telegram` entry from Antigravity / Claude Desktop / Claude Code CLI / Codex configs while preserving other MCP servers, cleans `/tgbot` skills, and optionally purges `~/.telegram-mcp`.
+- **GUI Proxy Support (`TELEGRAM_PROXY` / `proxy_url`)**: Allows GUI Desktop Apps (Antigravity Desktop, Claude Desktop, Codex App) that do not inherit shell `HTTPS_PROXY` to connect to `api.telegram.org` via HTTP/SOCKS proxy configured in `~/.telegram-mcp/config.json`, with proxy credentials masked in logs and diagnostics.
+- **3-OS GitHub Actions CI (`.github/workflows/ci.yml`)**: Automated pytest verification across `ubuntu-latest`, `macos-latest`, and `windows-latest`, plus 64-bit Windows `OpenProcess` handle type safety in `storage.py`.
+- **Client Naming & Documentation Cleanup**: Accurately distinguishes `Claude Desktop` and `Claude Code CLI` (removing legacy `"Claude Code App"` references), refines positioning for Antigravity and third-party API Claude/Codex users, and removes obsolete `v0.2` documentation files.
+
 ## [2.0.1] - 2026-12-06
 
 ### Security, Rich Mobile Bridge & CI Automation

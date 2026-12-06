@@ -9,7 +9,7 @@ RED='\033[0;31m'
 NC='\033[0m'
 
 echo -e "${BOLD}🚀 Telegram MCP Server — One-Click Installer${NC}"
-echo "Supports: Antigravity App/CLI · Claude Code App/CLI · Claude Desktop · Codex App/CLI"
+echo "Supports: Antigravity App/IDE/CLI · Claude Desktop · Claude Code CLI · Codex App/CLI"
 echo ""
 
 PYPI_SPEC="telegram-mcp-server>=2.0.0"

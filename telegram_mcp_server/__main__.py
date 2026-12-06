@@ -32,7 +32,7 @@ async def run_mcp_server(
         extra_secrets=(cfg.bot_token,) if cfg.bot_token else (),
     )
     store = StateStore()
-    api = TelegramClient(cfg.bot_token, store=store)
+    api = TelegramClient(cfg.bot_token, store=store, proxy_url=cfg.proxy_url)
     mcp, runtime = create_mcp_server(cfg, store, api, transport_mode=transport)
 
     stop_event = asyncio.Event()

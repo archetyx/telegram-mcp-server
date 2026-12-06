@@ -44,6 +44,14 @@ def test_token_redaction_in_strings_exceptions_and_logs():
     assert filt.filter(record) is True
     assert secret_tok not in record.getMessage()
 
+    # Verify HTTP and SOCKS proxy credentials are scrubbed while preserving scheme and host:port
+    proxy_msg = "Failed via http://alice:s3cretPass!@127.0.0.1:7890 and socks5h://bob:topsecret@10.0.0.2:1080"
+    scrubbed_proxy = redact_secrets(proxy_msg)
+    assert "s3cretPass!" not in scrubbed_proxy
+    assert "topsecret" not in scrubbed_proxy
+    assert "http://***REDACTED***@127.0.0.1:7890" in scrubbed_proxy
+    assert "socks5h://***REDACTED***@10.0.0.2:1080" in scrubbed_proxy
+
 
 def test_validate_private_user_id_rejects_groups_channels_and_empty():
     ok, uid = validate_private_user_id("7021932416")

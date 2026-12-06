@@ -45,7 +45,11 @@ def test_detect_client_type_exit_intents_and_durations():
     )
     assert (
         detect_client_type(
-            base, "antigravity", parent_process="/runner/bin --client 1", cwd="/proj", system="Linux"
+            base,
+            "antigravity",
+            parent_process="/runner/bin --client 1",
+            cwd="/proj",
+            system="Linux",
         )
         == "antigravity-app"
     )

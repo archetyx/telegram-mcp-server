@@ -198,7 +198,7 @@ def detect_all_clients() -> list[ClientStatus]:
         ),
         ClientStatus(
             key="claude-code",
-            name="Claude Code (CLI / Desktop App / IDE)",
+            name="Claude Code (claude CLI / IDE)",
             installed=cc_inst,
             config_path=cc_path,
             configured=_json_has_telegram(cc_path),
@@ -505,10 +505,74 @@ def format_quick_add_commands() -> str:
     return (
         "# First bind your private Bot Token & User ID securely (0600 ~/.telegram-mcp/config.json):\n"
         "telegram-mcp-server setup\n\n"
-        "# Antigravity CLI & Desktop App (writes ~/.gemini/config/mcp_config.json):\n"
+        "# Antigravity Desktop App / IDE / agy CLI (writes ~/.gemini/config/mcp_config.json):\n"
         f"agy mcp add telegram {launch_str}\n\n"
-        "# Claude Code CLI & Desktop App:\n"
+        "# Claude Code CLI:\n"
         f"claude mcp add --transport stdio telegram -- {launch_str}\n\n"
-        "# Codex CLI & Desktop App:\n"
+        "# Codex CLI / App:\n"
         f"codex mcp add telegram -- {launch_str}"
     )
+
+
+def uninstall_client_configs_and_skills(*, base_home: Path | None = None) -> list[Path]:
+    """Safely remove `telegram` MCP entries and `/tgbot` skills across all client configs."""
+    home = base_home or Path.home()
+    cleaned: list[Path] = []
+
+    json_paths = [
+        home / ".gemini" / "config" / "mcp_config.json",
+        home / ".gemini" / "antigravity" / "mcp_config.json",
+        home / ".claude.json",
+        (
+            get_claude_desktop_config_path()
+            if base_home is None
+            else (home / ".config" / "Claude" / "claude_desktop_config.json")
+        ),
+    ]
+    for jpath in json_paths:
+        if not jpath.exists():
+            continue
+        data = _load_json(jpath)
+        servers = data.get("mcpServers")
+        if isinstance(servers, dict) and "telegram" in servers:
+            servers.pop("telegram", None)
+            _save_json(jpath, data)
+            cleaned.append(jpath)
+
+    codex_toml = home / ".codex" / "config.toml"
+    if codex_toml.exists():
+        try:
+            tdata = toml.load(codex_toml)
+            mservers = tdata.get("mcp_servers")
+            if isinstance(mservers, dict) and "telegram" in mservers:
+                mservers.pop("telegram", None)
+                tmp = codex_toml.with_suffix(".toml.tmp")
+                tmp.write_text(toml.dumps(tdata), encoding="utf-8")
+                os.replace(tmp, codex_toml)
+                cleaned.append(codex_toml)
+        except Exception:
+            pass
+
+    skill_dirs = [
+        home / ".gemini" / "config" / "skills" / "tgbot",
+        home / ".agents" / "skills" / "tgbot",
+        home / ".gemini" / "antigravity" / "skills" / "tgbot",
+        home / ".claude" / "skills" / "tgbot",
+        home / ".codex" / "skills" / "tgbot",
+    ]
+    for sdir in skill_dirs:
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+            cleaned.append(sdir)
+
+    extra_files = [
+        home / ".gemini" / "antigravity" / "global_workflows" / "tgbot.md",
+        home / ".claude" / "commands" / "tgbot.md",
+        home / ".codex" / "prompts" / "tgbot.md",
+    ]
+    for fpath in extra_files:
+        if fpath.exists():
+            fpath.unlink(missing_ok=True)
+            cleaned.append(fpath)
+
+    return cleaned

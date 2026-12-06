@@ -289,10 +289,13 @@ def detect_client_type(
         return "codex-cli"
 
     if "claude" in combined or os.getenv("CLAUDECODE") or os.getenv("CLAUDE_CODE_ENTRYPOINT"):
-        if "desktop" in combined or "claude-ai" in raw or "/claude.app/" in combined:
+        if (
+            "desktop" in combined
+            or "claude-ai" in raw
+            or "/claude.app/" in combined
+            or (mac_root_gui and "code" not in combined and not os.getenv("CLAUDECODE"))
+        ):
             return "claude-desktop"
-        if "app" in combined or mac_root_gui:
-            return "claude-code-app"
         return "claude-code"
 
     if raw:
@@ -306,7 +309,6 @@ def _client_prefix(client_type: str) -> str:
         "antigravity-ide": "agy-ide",
         "antigravity-cli": "agy",
         "claude-desktop": "claude-app",
-        "claude-code-app": "claude-app",
         "claude-code": "claude",
         "codex-app": "codex-app",
         "codex-cli": "codex",
@@ -850,7 +852,7 @@ def create_mcp_server(
     """Create and configure the pure Telegram MCP v2 server and its runtime state."""
     cfg = settings or load_settings()
     st = store or StateStore()
-    tg_api = api or TelegramClient(cfg.bot_token, store=st)
+    tg_api = api or TelegramClient(cfg.bot_token, store=st, proxy_url=cfg.proxy_url)
     runtime = ServerRuntime(cfg, st, tg_api, transport_mode=transport_mode)
 
     from importlib.metadata import PackageNotFoundError, version as pkg_version
@@ -858,14 +860,14 @@ def create_mcp_server(
     try:
         srv_ver = pkg_version("telegram-mcp-server")
     except PackageNotFoundError:
-        srv_ver = "2.0.1"
+        srv_ver = "2.0.2"
 
     mcp = MCPServer(
         name="telegram",
         title="Telegram Mobile I/O Bridge MCP Server",
         description=(
-            "Secure, 100% pure MCP mobile interaction bridge for Antigravity App/CLI, "
-            "Claude Code App/CLI, Claude Desktop, and Codex App/CLI via private Telegram."
+            "Secure, 100% pure MCP mobile interaction bridge for Antigravity App/IDE/CLI, "
+            "Claude Desktop, Claude Code CLI, and Codex via private Telegram."
         ),
         instructions=SERVER_INSTRUCTIONS,
         version=srv_ver,

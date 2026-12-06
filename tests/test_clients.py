@@ -16,7 +16,7 @@ from telegram_mcp_server.clients import (
     format_quick_add_commands,
     install_companion_skills,
 )
-from telegram_mcp_server.config import load_settings, save_file_config
+from telegram_mcp_server.config import Settings, load_settings, save_file_config
 
 
 def test_configure_all_four_client_surfaces_omit_secrets_by_default(tmp_path: Path):
@@ -127,13 +127,74 @@ def test_companion_skill_installer_and_shared_config(tmp_path: Path, monkeypatch
     assert s2.bot_token == "env:tok" and s2.primary_chat_id == "111111"
 
 
-def test_cli_parser_and_version(capsys):
+def test_cli_parser_uninstall_and_version(tmp_path: Path, capsys):
     from telegram_mcp_server import __version__
+    from telegram_mcp_server.clients import uninstall_client_configs_and_skills
 
     parser = build_parser()
     ns = parser.parse_args(["daemon", "start", "--http", "--port", "9000"])
     assert ns.command == "daemon" and ns.action == "start" and ns.http is True and ns.port == 9000
 
+    ns_un = parser.parse_args(["uninstall", "--purge"])
+    assert ns_un.command == "uninstall" and ns_un.purge is True
+
+    # Setup fake home with Antigravity + Codex configs (containing another MCP server) + skills
+    agy_path = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    agy_path.parent.mkdir(parents=True)
+    agy_path.write_text(
+        json.dumps({"mcpServers": {"github": {"command": "gh"}, "telegram": {"command": "tg"}}}),
+        encoding="utf-8",
+    )
+    install_companion_skills(["antigravity", "claude-code", "codex"], base_home=tmp_path)
+
+    cleaned = uninstall_client_configs_and_skills(base_home=tmp_path)
+    assert agy_path in cleaned
+    remaining = json.loads(agy_path.read_text(encoding="utf-8"))
+    assert "github" in remaining["mcpServers"]
+    assert "telegram" not in remaining["mcpServers"]
+    assert not (tmp_path / ".gemini" / "config" / "skills" / "tgbot").exists()
+
     main(["--version"])
     out = capsys.readouterr().out
     assert __version__ in out
+
+
+def test_proxy_url_config_and_client_wiring(tmp_path: Path, monkeypatch):
+    from telegram_mcp_server.bot import TelegramBotHub
+    from telegram_mcp_server.storage import StateStore
+    from telegram_mcp_server.telegram_api import TelegramClient
+
+    cfg_path = tmp_path / "config.json"
+    save_file_config(
+        {
+            "bot_token": "123456:ABCDEF_valid_token_format_12345",
+            "user_id": "10001",
+            "proxy_url": "http://127.0.0.1:7890",
+        },
+        cfg_path,
+    )
+    monkeypatch.delenv("TELEGRAM_PROXY", raising=False)
+    s_file = load_settings(cfg_path)
+    assert s_file.proxy_url == "http://127.0.0.1:7890"
+
+    monkeypatch.setenv("TELEGRAM_PROXY", "http://127.0.0.1:8888")
+    s_env = load_settings(cfg_path)
+    assert s_env.proxy_url == "http://127.0.0.1:8888"
+
+    tg_client = TelegramClient(s_file.bot_token, proxy_url=s_file.proxy_url)
+    assert tg_client.proxy_url == "http://127.0.0.1:7890"
+    http_client = tg_client._get_client()
+    assert not http_client.is_closed
+
+    socks_client = TelegramClient(s_file.bot_token, proxy_url="socks5://127.0.0.1:1080")
+    assert not socks_client._get_client().is_closed
+
+    store = StateStore(db_path=tmp_path / "state.db")
+    hub = TelegramBotHub(s_file, store=store)
+    app = hub.build_application()
+    assert app is not None
+
+    s_socks = Settings(
+        bot_token=s_file.bot_token, user_id="10001", proxy_url="socks5://127.0.0.1:1080"
+    )
+    assert TelegramBotHub(s_socks, store=store).build_application() is not None

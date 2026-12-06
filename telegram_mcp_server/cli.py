@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import platform
 import shutil
 import sys
@@ -20,10 +21,12 @@ from .clients import (
     detect_server_launch_command,
     format_quick_add_commands,
     install_companion_skills,
+    uninstall_client_configs_and_skills,
 )
 from .config import (
     get_config_file,
     get_db_path,
+    get_home_dir,
     load_file_config,
     load_settings,
     save_file_config,
@@ -35,7 +38,7 @@ from .daemon import (
     start_daemon_background,
     stop_daemon,
 )
-from .security import safe_error_message, validate_private_user_id
+from .security import redact_secrets, safe_error_message, validate_private_user_id
 from .storage import StateStore
 from .telegram_api import TelegramClient
 
@@ -54,12 +57,17 @@ SECURITY_BANNER = """
 """.strip()
 
 
-async def _lookup_private_sender_candidates(bot_token: str) -> list[tuple[str, str]]:
+async def _lookup_private_sender_candidates(
+    bot_token: str, proxy_url: str = ""
+) -> list[tuple[str, str]]:
     """Fetch recent 1-on-1 PRIVATE chat senders as a lookup hint (ignores all groups/channels)."""
     import httpx
 
     seen: dict[str, str] = {}
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    client_kwargs: dict[str, object] = {"timeout": 10.0}
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+    async with httpx.AsyncClient(**client_kwargs) as client:
         resp = await client.get(f"https://api.telegram.org/bot{bot_token}/getUpdates")
         data = resp.json() if resp.status_code == 200 else {}
         for upd in reversed(data.get("result", [])):
@@ -126,7 +134,7 @@ async def interactive_setup() -> None:
     print(f"Selected: {', '.join(selected_keys)}")
     print()
 
-    # Step 2: Prominent Security Warning + Bot Token
+    # Step 2: Prominent Security Warning + Bot Token + Optional Proxy
     print("Step 2: Bot Privacy Warning & Bot Token")
     print(SECURITY_BANNER)
     print()
@@ -146,7 +154,31 @@ async def interactive_setup() -> None:
         print("❌ Valid Bot Token is required.")
         sys.exit(1)
 
-    api = TelegramClient(bot_token)
+    detected_proxy = str(
+        existing_cfg.get("proxy_url")
+        or os.getenv("TELEGRAM_PROXY")
+        or os.getenv("HTTPS_PROXY")
+        or os.getenv("https_proxy")
+        or os.getenv("HTTP_PROXY")
+        or os.getenv("http_proxy")
+        or ""
+    ).strip()
+    if detected_proxy:
+        proxy_in = input(
+            f"HTTP/SOCKS Proxy URL for GUI apps [Enter to use {redact_secrets(detected_proxy)}, or 'none' to disable]: "
+        ).strip()
+        if proxy_in.lower() in {"none", "off", "clear", "-"}:
+            proxy_url = ""
+        else:
+            proxy_url = proxy_in or detected_proxy
+    else:
+        proxy_url = input(
+            "Optional HTTP/SOCKS Proxy URL (e.g. http://127.0.0.1:7890, Enter to skip): "
+        ).strip()
+        if proxy_url.lower() in {"none", "off", "clear", "-"}:
+            proxy_url = ""
+
+    api = TelegramClient(bot_token, proxy_url=proxy_url)
     bot_username = ""
     try:
         me = await api.get_me()
@@ -193,7 +225,7 @@ async def interactive_setup() -> None:
 
         if raw_uid in {"?", "detect", "lookup"}:
             try:
-                candidates = await _lookup_private_sender_candidates(bot_token)
+                candidates = await _lookup_private_sender_candidates(bot_token, proxy_url=proxy_url)
                 if candidates:
                     print("🔍 最近私聊过该 Bot 的个人账号参考（已自动过滤所有群聊）：")
                     for cid, clabel in candidates[:5]:
@@ -226,6 +258,10 @@ async def interactive_setup() -> None:
     merged_cfg["chat_id"] = user_id
     merged_cfg["allowed_user_ids"] = [user_id]
     merged_cfg["allowed_chat_ids"] = [user_id]
+    if proxy_url:
+        merged_cfg["proxy_url"] = proxy_url
+    else:
+        merged_cfg.pop("proxy_url", None)
     shared_path = save_file_config(merged_cfg)
     print(f"✅ Protected credentials saved (0600, owner-only): {shared_path}")
     print("   (Client MCP configs omit plaintext Bot Tokens and read from this protected file)")
@@ -239,7 +275,7 @@ async def interactive_setup() -> None:
 
     if "claude-code" in selected_keys:
         p, sp = configure_claude_code(bot_token, user_id, scope="user", command=cmd, args=args)
-        print(f"✅ Claude Code CLI / Desktop App configured: {p}")
+        print(f"✅ Claude Code CLI configured: {p}")
         if sp:
             print(f"   Timeout settings updated: {sp}")
 
@@ -314,6 +350,9 @@ def cmd_show_config() -> None:
     print(f"Bound User ID      : {settings.primary_user_id or '❌ Not set'}")
     print(f"Private Chat ID    : {settings.primary_chat_id or '❌ Not set'}")
     print(f"Allowed User IDs   : {', '.join(settings.effective_allowed_user_ids) or '❌ None'}")
+    print(
+        f"Proxy URL          : {redact_secrets(settings.proxy_url) if settings.proxy_url else 'direct (no proxy)'}"
+    )
     print(f"Wait chunk (CLI)   : {settings.default_cli_wait}s")
     print(f"Wait chunk (App)   : {settings.default_app_wait}s")
     print(f"Wait chunk (Claude): {settings.default_desktop_wait}s")
@@ -358,6 +397,9 @@ async def cmd_doctor() -> None:
     )
 
     settings = load_settings()
+    print(
+        f"Proxy      : {redact_secrets(settings.proxy_url) if settings.proxy_url else 'direct (no proxy)'}"
+    )
     try:
         settings.validate()
         print(f"User Auth  : ✅ Private personal User ID bound ({settings.primary_user_id})")
@@ -365,7 +407,7 @@ async def cmd_doctor() -> None:
         print(f"User Auth  : ❌ {exc}")
 
     if settings.bot_token:
-        api = TelegramClient(settings.bot_token)
+        api = TelegramClient(settings.bot_token, proxy_url=settings.proxy_url)
         try:
             me = await api.get_me()
             uname = me.get("username")
@@ -466,9 +508,41 @@ def build_parser() -> argparse.ArgumentParser:
         default=["antigravity", "claude-code", "codex"],
     )
 
+    p_uninst = sub.add_parser(
+        "uninstall", help="Remove Telegram MCP entries from client configs and skills"
+    )
+    p_uninst.add_argument(
+        "--purge",
+        action="store_true",
+        help="Also delete ~/.telegram-mcp (config.json, state.db, logs, uploads)",
+    )
+
     sub.add_parser("version", help="Show version")
 
     return parser
+
+
+def cmd_uninstall(*, purge: bool = False) -> None:
+    """Stop daemon, remove client MCP entries & `/tgbot` skills, and optionally purge ~/.telegram-mcp."""
+    stopped, msg = stop_daemon()
+    if stopped:
+        print(f"✅ {msg}")
+
+    removed = uninstall_client_configs_and_skills()
+    for p in removed:
+        print(f"🧹 Cleaned: {p}")
+    if not removed:
+        print("ℹ️  No client MCP entries or /tgbot skills needed cleanup.")
+
+    home_dir = get_home_dir()
+    if purge and home_dir.exists():
+        shutil.rmtree(home_dir, ignore_errors=True)
+        print(f"🗑️  Purged state & credentials directory: {home_dir}")
+    elif home_dir.exists():
+        print(f"ℹ️  Kept {home_dir} (pass `--purge` to delete saved credentials & state.db).")
+
+    print("\nTo remove the CLI package itself, run:")
+    print("  uv tool uninstall telegram-mcp-server   # or: pip uninstall telegram-mcp-server")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -500,6 +574,10 @@ def main(argv: list[str] | None = None) -> None:
         paths = install_companion_skills(args.targets)
         for p in paths:
             print(f"✅ Installed skill: {p}")
+        return
+
+    if args.command == "uninstall":
+        cmd_uninstall(purge=args.purge)
         return
 
     if args.command == "daemon":

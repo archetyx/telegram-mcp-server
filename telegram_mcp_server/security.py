@@ -15,6 +15,7 @@ MAX_TELEGRAM_FILE_BYTES = 50 * 1024 * 1024  # 50 MB Telegram Bot API upload limi
 # Matches Telegram Bot API URLs/tokens such as `bot123456789:AAbbCCdd_123-xyz` or raw `123456789:AA...`
 _BOT_URL_TOKEN_RE = re.compile(r"bot\d{3,}:[A-Za-z0-9_-]{6,}")
 _RAW_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
+_PROXY_AUTH_RE = re.compile(r"((?:https?|socks5h?)://)([^/\s:@]+:[^/\s@]+)@")
 
 # Directories that must NEVER be browsed or exfiltrated via Telegram
 SENSITIVE_DIR_NAMES: frozenset[str] = frozenset(
@@ -99,11 +100,12 @@ SENSITIVE_FILE_GLOBS: tuple[str, ...] = (
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Mask Telegram Bot tokens and any explicit secret values from logs or error messages."""
+    """Mask Telegram Bot tokens, proxy credentials, and explicit secrets from logs/errors."""
     if not text:
         return ""
     masked = _BOT_URL_TOKEN_RE.sub("bot***REDACTED***", text)
     masked = _RAW_BOT_TOKEN_RE.sub("***REDACTED_TOKEN***", masked)
+    masked = _PROXY_AUTH_RE.sub(r"\1***REDACTED***@", masked)
     for secret in extra_secrets:
         cleaned = (secret or "").strip()
         if cleaned and len(cleaned) >= 6 and cleaned in masked:
