@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-06
+
+### Security, Rich Mobile Bridge & CI Automation
+- **Mandatory Private `USER_ID` Lock & Bot Privacy Warnings**: Enforces positive personal `USER_ID` in `setup` and runtime `private` chat validation, rejecting all group/supergroup/channel IDs and auditing `can_join_groups`.
+- **Symlink-Aware Super-Secret Guardrail & Token Redaction (`security.py`)**: Blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.telegram-mcp`, `.env*`, `*.pem`, `*.key`, `id_rsa*`, and `*service-account*.json` across outbound files and `/file` `/ls`; scrubs Bot Tokens from rotating logs and exceptions; omits plaintext secrets from client MCP configs by default.
+- **Redesigned 5-Tool Rich Mobile I/O**:
+  - Unified `telegram_report` supporting Markdown → Telegram HTML, `<blockquote expandable>` collapsible details, `code`, `files` (`sendMediaGroup` photo albums + `.md`/`.docx`/`.xlsx`/`.pptx`/`.pdf`), and `url` / callback buttons.
+  - Enhanced `telegram_ask` with `multi_select=True` live checkboxes, anti-truncation numbered descriptions, HTML/URL-preserving button clicks, and `(question_id, asked_at)` causal matching to prevent stale inbox hijacks.
+  - Hardened `telegram_wait` with media-group album coalescing, natural exit matching, honest `idle` status transitions, and anti-spin circuit breakers.
+- **Automated GitHub Release → PyPI Pipeline**: Added `.github/workflows/publish-pypi.yml` for automated test verification and PyPI publishing on every GitHub Release.
+
 ## [2.0.0] - 2026-11-30
 
 ### Major Architectural Refactor (100% Pure Official MCP Remote Control Hub)
