@@ -1,6 +1,6 @@
 """Telegram MCP Server v2 — 100% Pure MCP Mobile Remote Control Hub."""
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __author__ = "Ray Volcy"
 __license__ = "MIT"
 

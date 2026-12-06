@@ -128,10 +128,12 @@ def test_companion_skill_installer_and_shared_config(tmp_path: Path, monkeypatch
 
 
 def test_cli_parser_and_version(capsys):
+    from telegram_mcp_server import __version__
+
     parser = build_parser()
     ns = parser.parse_args(["daemon", "start", "--http", "--port", "9000"])
     assert ns.command == "daemon" and ns.action == "start" and ns.http is True and ns.port == 9000
 
     main(["--version"])
     out = capsys.readouterr().out
-    assert "2.0.0" in out
+    assert __version__ in out

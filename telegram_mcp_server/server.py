@@ -853,6 +853,13 @@ def create_mcp_server(
     tg_api = api or TelegramClient(cfg.bot_token, store=st)
     runtime = ServerRuntime(cfg, st, tg_api, transport_mode=transport_mode)
 
+    from importlib.metadata import PackageNotFoundError, version as pkg_version
+
+    try:
+        srv_ver = pkg_version("telegram-mcp-server")
+    except PackageNotFoundError:
+        srv_ver = "2.0.1"
+
     mcp = MCPServer(
         name="telegram",
         title="Telegram Mobile I/O Bridge MCP Server",
@@ -861,7 +868,7 @@ def create_mcp_server(
             "Claude Code App/CLI, Claude Desktop, and Codex App/CLI via private Telegram."
         ),
         instructions=SERVER_INSTRUCTIONS,
-        version="2.0.0",
+        version=srv_ver,
     )
 
     # ------------------------------------------------------------------
