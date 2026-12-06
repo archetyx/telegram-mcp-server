@@ -28,7 +28,7 @@ jobs:
           echo "Verified tag $RELEASE_TAG matches package version $PKG_VER"
       - name: Install dependencies & run pytest
         run: |
-          uv venv .venv
+          uv venv --clear .venv
           uv pip install --python .venv/bin/python -e ".[dev]"
           .venv/bin/pytest -v
 
@@ -46,8 +46,7 @@ jobs:
           python-version: "3.12"
       - name: Build wheel and sdist
         run: uv build
-      - name: Publish to PyPI (API Token or Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          skip-existing: true
+      - name: Publish to PyPI
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: uv publish --check-url https://pypi.org/simple/
