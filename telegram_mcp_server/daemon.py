@@ -29,6 +29,10 @@ from .server import create_mcp_server
 from .storage import StateStore, _pid_is_alive
 from .telegram_api import TelegramClient
 
+from logging.handlers import RotatingFileHandler
+
+from .security import SecretRedactingFilter, ensure_private_dir, ensure_private_file
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,14 +40,27 @@ def get_daemon_log_path() -> Path:
     return get_log_dir() / "daemon.log"
 
 
-def configure_logging(log_file: Path | None = None, *, to_stderr: bool = True) -> None:
-    log_dir = get_log_dir()
-    log_dir.mkdir(parents=True, exist_ok=True)
+def configure_logging(
+    log_file: Path | None = None,
+    *,
+    to_stderr: bool = True,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    log_dir = ensure_private_dir(get_log_dir())
     target_log = log_file or (log_dir / "server.log")
 
-    handlers: list[logging.Handler] = [logging.FileHandler(str(target_log), encoding="utf-8")]
+    file_handler = RotatingFileHandler(
+        str(target_log), maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
+    )
+    ensure_private_file(target_log)
+    redact_filter = SecretRedactingFilter(extra_secrets=extra_secrets)
+    file_handler.addFilter(redact_filter)
+
+    handlers: list[logging.Handler] = [file_handler]
     if to_stderr:
-        handlers.append(logging.StreamHandler(sys.stderr))
+        stderr_handler = logging.StreamHandler(sys.stderr)
+        stderr_handler.addFilter(redact_filter)
+        handlers.append(stderr_handler)
 
     logging.basicConfig(
         level=getattr(logging, os.getenv("TELEGRAM_LOG_LEVEL", "INFO").upper(), logging.INFO),
@@ -51,6 +68,9 @@ def configure_logging(log_file: Path | None = None, *, to_stderr: bool = True) -
         handlers=handlers,
         force=True,
     )
+    # Prevent httpx / python-telegram-bot from logging full Bot Token URLs at INFO level
+    for noisy_logger in ("httpx", "httpcore", "telegram", "telegram.ext"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
 
 def get_daemon_pid() -> int | None:
@@ -148,13 +168,18 @@ async def run_daemon_foreground(
     port: int = 8765,
 ) -> None:
     """Run the standalone Telegram Hub daemon in the foreground until SIGINT/SIGTERM."""
-    configure_logging(get_daemon_log_path(), to_stderr=True)
     cfg = settings or load_settings()
+    configure_logging(
+        get_daemon_log_path(),
+        to_stderr=True,
+        extra_secrets=(cfg.bot_token,) if cfg.bot_token else (),
+    )
     cfg.validate()
 
     pid_file = get_daemon_pid_path()
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(pid_file.parent)
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    ensure_private_file(pid_file)
 
     store = StateStore()
     api = TelegramClient(cfg.bot_token, store=store)
@@ -202,4 +227,6 @@ async def run_daemon_foreground(
         await asyncio.gather(*tasks, return_exceptions=True)
         if runtime is not None:
             await runtime.shutdown()
+        else:
+            await api.aclose()
         pid_file.unlink(missing_ok=True)

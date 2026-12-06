@@ -4,7 +4,7 @@ __version__ = "2.0.0"
 __author__ = "Ray Volcy"
 __license__ = "MIT"
 
-from . import bot, clients, config, daemon, leader, server, storage, telegram_api
+from . import bot, clients, config, daemon, leader, security, server, storage, telegram_api
 
 __all__ = [
     "__version__",
@@ -13,6 +13,7 @@ __all__ = [
     "config",
     "daemon",
     "leader",
+    "security",
     "server",
     "storage",
     "telegram_api",

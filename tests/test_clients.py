@@ -1,4 +1,4 @@
-"""Tests for multi-client configurators, skill installer, and CLI entry points."""
+"""Tests for multi-client configurators, zero-secret client configs, skill installer, and CLI."""
 
 from __future__ import annotations
 
@@ -13,52 +13,93 @@ from telegram_mcp_server.clients import (
     configure_claude_code,
     configure_claude_desktop,
     configure_codex,
+    format_quick_add_commands,
     install_companion_skills,
 )
 from telegram_mcp_server.config import load_settings, save_file_config
 
 
-def test_configure_all_four_client_surfaces(tmp_path: Path):
-    # Antigravity (user scope preserves existing servers)
+def test_configure_all_four_client_surfaces_omit_secrets_by_default(tmp_path: Path):
+    # Antigravity (user scope preserves existing servers and omits plaintext secrets by default!)
     agy_cfg = tmp_path / "antigravity_mcp.json"
     agy_cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "foo"}}}), encoding="utf-8")
-    configure_antigravity("tok:1", "chat1", scope="user", command="uvx", args=["telegram-mcp-server"], config_path=agy_cfg)
+    configure_antigravity(
+        "tok:1",
+        "12345",
+        scope="user",
+        command="telegram-mcp-server",
+        args=[],
+        config_path=agy_cfg,
+    )
     data = json.loads(agy_cfg.read_text(encoding="utf-8"))
     assert "other" in data["mcpServers"]
-    assert data["mcpServers"]["telegram"]["command"] == "uvx"
-    assert data["mcpServers"]["telegram"]["env"]["TELEGRAM_BOT_TOKEN"] == "tok:1"
+    assert data["mcpServers"]["telegram"]["command"] == "telegram-mcp-server"
+    assert "env" not in data["mcpServers"]["telegram"]
 
-    # Antigravity project scope omits secrets (relies on ~/.telegram-mcp/config.json)
-    agy_proj = tmp_path / "proj_mcp.json"
-    configure_antigravity("tok:1", "chat1", scope="project", command="uvx", args=["telegram-mcp-server"], config_path=agy_proj)
-    proj_data = json.loads(agy_proj.read_text(encoding="utf-8"))
-    assert "env" not in proj_data["mcpServers"]["telegram"]
+    # Explicit include_secrets=True still supported if explicitly requested
+    agy_explicit = tmp_path / "agy_explicit.json"
+    configure_antigravity(
+        "tok:1",
+        "12345",
+        include_secrets=True,
+        command="telegram-mcp-server",
+        args=[],
+        config_path=agy_explicit,
+    )
+    exp_data = json.loads(agy_explicit.read_text(encoding="utf-8"))
+    assert exp_data["mcpServers"]["telegram"]["env"]["TELEGRAM_BOT_TOKEN"] == "tok:1"
+    assert exp_data["mcpServers"]["telegram"]["env"]["TELEGRAM_USER_ID"] == "12345"
 
-    # Claude Code (config + settings timeout)
+    # Claude Code (config + settings timeout, zero plaintext token)
     cc_cfg = tmp_path / "claude.json"
     cc_settings = tmp_path / "settings.json"
-    configure_claude_code("tok:1", "chat1", scope="user", command="uvx", args=["telegram-mcp-server"], config_path=cc_cfg, settings_path=cc_settings)
-    assert json.loads(cc_cfg.read_text(encoding="utf-8"))["mcpServers"]["telegram"]["command"] == "uvx"
+    configure_claude_code(
+        "tok:1",
+        "12345",
+        scope="user",
+        command="telegram-mcp-server",
+        args=[],
+        config_path=cc_cfg,
+        settings_path=cc_settings,
+    )
+    cc_json = json.loads(cc_cfg.read_text(encoding="utf-8"))
+    assert cc_json["mcpServers"]["telegram"]["command"] == "telegram-mcp-server"
+    assert "env" not in cc_json["mcpServers"]["telegram"]
     s_data = json.loads(cc_settings.read_text(encoding="utf-8"))
     assert s_data["env"]["MCP_TOOL_TIMEOUT"] == "604800000"
     assert s_data["env"]["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] == "3600000"
 
-    # Claude Desktop includes desktop client hint
+    # Claude Desktop includes ONLY non-secret client hint
     cd_cfg = tmp_path / "claude_desktop_config.json"
-    configure_claude_desktop("tok:1", "chat1", command="uvx", args=["telegram-mcp-server"], config_path=cd_cfg)
+    configure_claude_desktop(
+        "tok:1", "12345", command="telegram-mcp-server", args=[], config_path=cd_cfg
+    )
     cd_data = json.loads(cd_cfg.read_text(encoding="utf-8"))
-    assert cd_data["mcpServers"]["telegram"]["env"]["TELEGRAM_CLIENT"] == "claude-desktop"
+    assert cd_data["mcpServers"]["telegram"]["env"] == {"TELEGRAM_CLIENT": "claude-desktop"}
 
-    # Codex TOML with 7-day tool_timeout_sec
+    # Codex TOML with 7-day tool_timeout_sec and zero plaintext token
     cx_cfg = tmp_path / "config.toml"
-    configure_codex("tok:1", "chat1", scope="user", command="uvx", args=["telegram-mcp-server"], config_path=cx_cfg)
+    configure_codex(
+        "tok:1",
+        "12345",
+        scope="user",
+        command="telegram-mcp-server",
+        args=[],
+        config_path=cx_cfg,
+    )
     cx_data = toml.load(cx_cfg)
     assert cx_data["mcp_servers"]["telegram"]["tool_timeout_sec"] == 604800
-    assert cx_data["mcp_servers"]["telegram"]["env"]["TELEGRAM_CHAT_ID"] == "chat1"
+    assert "env" not in cx_data["mcp_servers"]["telegram"]
+
+    # Quick-add CLI commands never expose TELEGRAM_BOT_TOKEN in shell history
+    quick_cmds = format_quick_add_commands()
+    assert "TELEGRAM_BOT_TOKEN" not in quick_cmds
 
 
 def test_companion_skill_installer_and_shared_config(tmp_path: Path, monkeypatch):
-    installed = install_companion_skills(["antigravity", "claude-code", "codex"], base_home=tmp_path)
+    installed = install_companion_skills(
+        ["antigravity", "claude-code", "codex"], base_home=tmp_path
+    )
     assert (tmp_path / ".gemini" / "config" / "skills" / "tgbot" / "SKILL.md").exists()
     assert (tmp_path / ".agents" / "skills" / "tgbot" / "SKILL.md").exists()
     assert (tmp_path / ".claude" / "skills" / "tgbot" / "SKILL.md").exists()
@@ -70,17 +111,20 @@ def test_companion_skill_installer_and_shared_config(tmp_path: Path, monkeypatch
         content = p.read_text(encoding="utf-8")
         assert "telegram_ask" in content and "telegram_wait" in content
 
-    # Shared config precedence: env overrides config.json
+    # Shared config precedence: env overrides config.json; user_id binds private chat_id
     cfg_path = tmp_path / "config.json"
-    save_file_config({"bot_token": "file:tok", "chat_id": "111"}, cfg_path)
+    save_file_config({"bot_token": "file:tok", "user_id": "111111"}, cfg_path)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_USER_ID", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     s1 = load_settings(cfg_path)
-    assert s1.bot_token == "file:tok" and s1.primary_chat_id == "111"
+    assert s1.bot_token == "file:tok"
+    assert s1.primary_user_id == "111111"
+    assert s1.primary_chat_id == "111111"
 
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env:tok")
     s2 = load_settings(cfg_path)
-    assert s2.bot_token == "env:tok" and s2.primary_chat_id == "111"
+    assert s2.bot_token == "env:tok" and s2.primary_chat_id == "111111"
 
 
 def test_cli_parser_and_version(capsys):

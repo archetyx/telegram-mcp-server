@@ -1,0 +1,49 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Run Security & Integration Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify Release Tag Matches Package Version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          PKG_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          NORM_TAG="${RELEASE_TAG#v}"
+          if [ "$NORM_TAG" != "$PKG_VER" ]; then
+            echo "::error::Release tag ($RELEASE_TAG) does not match pyproject.toml version ($PKG_VER)! Update pyproject.toml & __init__.py before releasing."
+            exit 1
+          fi
+          echo "Verified tag $RELEASE_TAG matches package version $PKG_VER"
+      - name: Install dependencies & run pytest
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
+          .venv/bin/pytest -v
+
+  publish:
+    name: Build & Sync to PyPI
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build wheel and sdist
+        run: uv build
+      - name: Publish to PyPI (API Token or Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

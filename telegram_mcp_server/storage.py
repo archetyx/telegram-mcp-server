@@ -84,6 +84,17 @@ CREATE TABLE IF NOT EXISTS user_state (
     pending_message_json TEXT,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS question_polls (
+    question_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    selected_json TEXT NOT NULL DEFAULT '[]',
+    extra_buttons_json TEXT NOT NULL DEFAULT '[]',
+    expires_at REAL NOT NULL,
+    submitted INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -224,10 +235,13 @@ class StateStore:
     """Thread- and multi-process-safe SQLite WAL state repository."""
 
     def __init__(self, db_path: Path | str | None = None):
+        from .security import ensure_private_dir, ensure_private_file
+
         self.db_path = Path(db_path) if db_path else get_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.db_path.parent)
         self.hostname = socket.gethostname()
         self._init_schema()
+        ensure_private_file(self.db_path)
 
     @contextmanager
     def _connect(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -436,8 +450,7 @@ class StateStore:
             exact_ci = [
                 r
                 for r in all_rows
-                if r["session_id"].lower() == q_low
-                or (r["alias"] and r["alias"].lower() == q_low)
+                if r["session_id"].lower() == q_low or (r["alias"] and r["alias"].lower() == q_low)
             ]
             if len(exact_ci) == 1:
                 return self._row_to_session(exact_ci[0])
@@ -451,9 +464,7 @@ class StateStore:
             if len(prefix_matches) == 1:
                 return self._row_to_session(prefix_matches[0])
 
-            suffix_matches = [
-                r for r in all_rows if r["session_id"].lower().endswith(q_low)
-            ]
+            suffix_matches = [r for r in all_rows if r["session_id"].lower().endswith(q_low)]
             if len(suffix_matches) == 1:
                 return self._row_to_session(suffix_matches[0])
 
@@ -462,8 +473,7 @@ class StateStore:
     def list_sessions(self, include_offline: bool = False) -> list[SessionRecord]:
         with self._connect() as conn:
             if include_offline:
-                rows = conn.execute(
-                    """
+                rows = conn.execute("""
                     SELECT * FROM sessions
                     ORDER BY
                         CASE status
@@ -474,11 +484,9 @@ class StateStore:
                             ELSE 4
                         END,
                         last_active DESC
-                    """
-                ).fetchall()
+                    """).fetchall()
             else:
-                rows = conn.execute(
-                    """
+                rows = conn.execute("""
                     SELECT * FROM sessions
                     WHERE status != 'offline'
                     ORDER BY
@@ -489,8 +497,7 @@ class StateStore:
                             ELSE 3
                         END,
                         last_active DESC
-                    """
-                ).fetchall()
+                    """).fetchall()
             return [self._row_to_session(r) for r in rows]
 
     def find_reusable_session_by_path(
@@ -594,9 +601,7 @@ class StateStore:
         except sqlite3.IntegrityError:
             return False, f"Alias '{cleaned}' is already used by another session"
 
-    def heartbeat(
-        self, session_id: str, pid: int | None = None, status: str | None = None
-    ) -> None:
+    def heartbeat(self, session_id: str, pid: int | None = None, status: str | None = None) -> None:
         now = time.time()
         with self._connect(immediate=True) as conn:
             if status:
@@ -645,8 +650,10 @@ class StateStore:
                 dead = False
                 if pid and host == self.hostname and not _pid_is_alive(pid):
                     dead = True
-                elif stale_seconds > 0 and (now - hb) > stale_seconds and not (
-                    pid and host == self.hostname and _pid_is_alive(pid)
+                elif (
+                    stale_seconds > 0
+                    and (now - hb) > stale_seconds
+                    and not (pid and host == self.hostname and _pid_is_alive(pid))
                 ):
                     dead = True
 
@@ -674,6 +681,7 @@ class StateStore:
                     (sid,),
                 )
             conn.execute("DELETE FROM actions WHERE expires_at < ?", (now,))
+            conn.execute("DELETE FROM question_polls WHERE expires_at < ?", (now,))
             conn.execute("DELETE FROM message_routes WHERE created_at < ?", (now - 7 * 86400,))
             return len(offline_ids)
 
@@ -721,8 +729,21 @@ class StateStore:
             )
             return int(cur.lastrowid)
 
-    def pop_inbox(self, session_id: str, question_id: str | None = None) -> InboxMessage | None:
-        """Atomically pop the oldest unconsumed inbound message for a session."""
+    def pop_inbox(
+        self,
+        session_id: str,
+        question_id: str | None = None,
+        *,
+        min_created_at: float | None = None,
+    ) -> InboxMessage | None:
+        """Atomically pop the oldest matching unconsumed inbound message for a session.
+
+        When `question_id` is supplied:
+        1. Prefer an explicit button/swipe reply bound to `reply_to_question_id == question_id`.
+        2. Otherwise, accept an untagged fresh message (`reply_to_question_id IS NULL`) ONLY if
+           it arrived at or after `min_created_at` (when specified), preventing stale pre-question
+           messages or answers to OTHER questions from hijacking this question!
+        """
         now = time.time()
         with self._connect(immediate=True) as conn:
             row = None
@@ -736,15 +757,47 @@ class StateStore:
                     """,
                     (session_id, question_id),
                 ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    """
-                    SELECT * FROM messages
-                    WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
-                    ORDER BY id ASC LIMIT 1
-                    """,
-                    (session_id,),
-                ).fetchone()
+                if row is None:
+                    if min_created_at is not None:
+                        row = conn.execute(
+                            """
+                            SELECT * FROM messages
+                            WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                              AND reply_to_question_id IS NULL AND created_at >= ?
+                            ORDER BY id ASC LIMIT 1
+                            """,
+                            (session_id, float(min_created_at)),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            """
+                            SELECT * FROM messages
+                            WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                              AND reply_to_question_id IS NULL
+                            ORDER BY id ASC LIMIT 1
+                            """,
+                            (session_id,),
+                        ).fetchone()
+            else:
+                if min_created_at is not None:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                          AND created_at >= ?
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (session_id, float(min_created_at)),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (session_id,),
+                    ).fetchone()
             if row is None:
                 return None
             conn.execute(
@@ -755,6 +808,52 @@ class StateStore:
             msg.consumed = True
             msg.consumed_at = now
             return msg
+
+    def pop_inbox_batch(
+        self,
+        session_id: str,
+        *,
+        max_items: int = 10,
+        min_created_at: float | None = None,
+    ) -> list[InboxMessage]:
+        """Atomically pop up to `max_items` unconsumed inbound messages in arrival order."""
+        now = time.time()
+        cap = max(1, min(int(max_items), 25))
+        with self._connect(immediate=True) as conn:
+            if min_created_at is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                      AND created_at >= ?
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (session_id, float(min_created_at), cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE session_id = ? AND direction = 'inbound' AND consumed = 0
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (session_id, cap),
+                ).fetchall()
+            if not rows:
+                return []
+            ids = [r["id"] for r in rows]
+            placeholders = ", ".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE messages SET consumed = 1, consumed_at = ? WHERE id IN ({placeholders})",
+                [now, *ids],
+            )
+            out: list[InboxMessage] = []
+            for r in rows:
+                m = self._row_to_message(r)
+                m.consumed = True
+                m.consumed_at = now
+                out.append(m)
+            return out
 
     def peek_inbox(self, session_id: str, limit: int = 10) -> list[InboxMessage]:
         with self._connect() as conn:
@@ -786,7 +885,7 @@ class StateStore:
             return cur.rowcount
 
     # ------------------------------------------------------------------
-    # Dynamic Actions / Buttons
+    # Dynamic Actions / Buttons & Multi-Select Polls
     # ------------------------------------------------------------------
 
     def create_action(
@@ -828,9 +927,7 @@ class StateStore:
         """Atomically fetch and mark an action executed. Returns (record, error_reason)."""
         now = time.time()
         with self._connect(immediate=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM actions WHERE action_id = ?", (action_id,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM actions WHERE action_id = ?", (action_id,)).fetchone()
             if not row:
                 return None, "not_found"
             if row["expires_at"] < now:
@@ -850,6 +947,111 @@ class StateStore:
                     executed=True,
                     created_at=row["created_at"],
                 ),
+                "",
+            )
+
+    def create_poll(
+        self,
+        question_id: str,
+        session_id: str,
+        options: list[dict[str, str]],
+        *,
+        extra_buttons: list[dict[str, str]] | None = None,
+        ttl_seconds: int = 86400,
+    ) -> None:
+        """Persist multi-select question state for interactive checkbox toggling."""
+        now = time.time()
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO question_polls (
+                    question_id, session_id, options_json, selected_json,
+                    extra_buttons_json, expires_at, submitted, created_at
+                ) VALUES (?, ?, ?, '[]', ?, ?, 0, ?)
+                """,
+                (
+                    question_id,
+                    session_id,
+                    json.dumps(options, ensure_ascii=False),
+                    json.dumps(extra_buttons or [], ensure_ascii=False),
+                    now + ttl_seconds,
+                    now,
+                ),
+            )
+
+    def toggle_poll_option(self, question_id: str, index: int) -> tuple[dict[str, Any] | None, str]:
+        """Atomically toggle option `index` in a multi-select question."""
+        now = time.time()
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM question_polls WHERE question_id = ?", (question_id,)
+            ).fetchone()
+            if not row:
+                return None, "not_found"
+            if row["expires_at"] < now:
+                return None, "expired"
+            if row["submitted"]:
+                return None, "already_submitted"
+
+            options = json.loads(row["options_json"] or "[]")
+            selected: list[int] = json.loads(row["selected_json"] or "[]")
+            extra_buttons = json.loads(row["extra_buttons_json"] or "[]")
+            if not (0 <= index < len(options)):
+                return None, "invalid_index"
+
+            if index in selected:
+                selected = [i for i in selected if i != index]
+            else:
+                selected.append(index)
+                selected.sort()
+
+            conn.execute(
+                "UPDATE question_polls SET selected_json = ? WHERE question_id = ?",
+                (json.dumps(selected), question_id),
+            )
+            return (
+                {
+                    "question_id": question_id,
+                    "session_id": row["session_id"],
+                    "options": options,
+                    "selected": selected,
+                    "extra_buttons": extra_buttons,
+                },
+                "",
+            )
+
+    def submit_poll(self, question_id: str) -> tuple[dict[str, Any] | None, str]:
+        """Atomically finalize a multi-select question and return chosen options."""
+        now = time.time()
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM question_polls WHERE question_id = ?", (question_id,)
+            ).fetchone()
+            if not row:
+                return None, "not_found"
+            if row["expires_at"] < now:
+                return None, "expired"
+            if row["submitted"]:
+                return None, "already_submitted"
+
+            options = json.loads(row["options_json"] or "[]")
+            selected: list[int] = json.loads(row["selected_json"] or "[]")
+            extra_buttons = json.loads(row["extra_buttons_json"] or "[]")
+            if not selected:
+                return None, "empty_selection"
+
+            conn.execute(
+                "UPDATE question_polls SET submitted = 1 WHERE question_id = ?",
+                (question_id,),
+            )
+            chosen = [options[i] for i in selected if 0 <= i < len(options)]
+            return (
+                {
+                    "question_id": question_id,
+                    "session_id": row["session_id"],
+                    "chosen": chosen,
+                    "extra_buttons": extra_buttons,
+                },
                 "",
             )
 
@@ -874,9 +1076,7 @@ class StateStore:
                 (int(telegram_message_id), str(chat_id), session_id, question_id, time.time()),
             )
 
-    def lookup_message_route(
-        self, telegram_message_id: int, chat_id: str
-    ) -> MessageRoute | None:
+    def lookup_message_route(self, telegram_message_id: int, chat_id: str) -> MessageRoute | None:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM message_routes WHERE telegram_message_id = ? AND chat_id = ?",
@@ -893,7 +1093,7 @@ class StateStore:
             )
 
     # ------------------------------------------------------------------
-    # Persistent User State (Pinned Session & Pending Target Picker)
+    # Persistent User State (Pinned Session & Queued Pending Target Picker)
     # ------------------------------------------------------------------
 
     def get_active_session(self, user_id: int | str) -> str | None:
@@ -919,22 +1119,30 @@ class StateStore:
             )
 
     def get_pending_message(self, user_id: int | str) -> dict[str, Any] | None:
+        items = self.get_pending_messages(user_id)
+        return items[-1] if items else None
+
+    def get_pending_messages(self, user_id: int | str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT pending_message_json FROM user_state WHERE user_id = ?",
                 (str(user_id),),
             ).fetchone()
             if not row or not row["pending_message_json"]:
-                return None
+                return []
             try:
                 data = json.loads(row["pending_message_json"])
-                return data if isinstance(data, dict) else None
+                if isinstance(data, dict):
+                    return [data]
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)]
             except Exception:
-                return None
+                pass
+            return []
 
     def set_pending_message(self, user_id: int | str, payload: dict[str, Any] | None) -> None:
         now = time.time()
-        raw = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        raw = json.dumps([payload], ensure_ascii=False) if payload is not None else None
         with self._connect(immediate=True) as conn:
             conn.execute(
                 """
@@ -946,3 +1154,59 @@ class StateStore:
                 """,
                 (str(user_id), raw, now),
             )
+
+    def append_pending_message(self, user_id: int | str, payload: dict[str, Any]) -> int:
+        """Append an unrouted message to the user's pending queue without overwriting prior messages."""
+        now = time.time()
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT pending_message_json FROM user_state WHERE user_id = ?",
+                (str(user_id),),
+            ).fetchone()
+            items: list[dict[str, Any]] = []
+            if row and row["pending_message_json"]:
+                try:
+                    parsed = json.loads(row["pending_message_json"])
+                    if isinstance(parsed, dict):
+                        items = [parsed]
+                    elif isinstance(parsed, list):
+                        items = [x for x in parsed if isinstance(x, dict)]
+                except Exception:
+                    items = []
+            items.append(payload)
+            items = items[-10:]  # Cap to 10 queued items
+            conn.execute(
+                """
+                INSERT INTO user_state (user_id, pending_message_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    pending_message_json = excluded.pending_message_json,
+                    updated_at = excluded.updated_at
+                """,
+                (str(user_id), json.dumps(items, ensure_ascii=False), now),
+            )
+            return len(items)
+
+    def pop_pending_messages(self, user_id: int | str) -> list[dict[str, Any]]:
+        """Atomically fetch and clear all pending unrouted messages for `user_id`."""
+        now = time.time()
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT pending_message_json FROM user_state WHERE user_id = ?",
+                (str(user_id),),
+            ).fetchone()
+            if not row or not row["pending_message_json"]:
+                return []
+            conn.execute(
+                "UPDATE user_state SET pending_message_json = NULL, updated_at = ? WHERE user_id = ?",
+                (now, str(user_id)),
+            )
+            try:
+                parsed = json.loads(row["pending_message_json"])
+                if isinstance(parsed, dict):
+                    return [parsed]
+                if isinstance(parsed, list):
+                    return [x for x in parsed if isinstance(x, dict)]
+            except Exception:
+                pass
+            return []

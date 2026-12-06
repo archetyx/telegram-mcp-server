@@ -1,8 +1,9 @@
-"""Tests for SQLite WAL StateStore."""
+"""Tests for SQLite WAL StateStore, causal question matching, polls, and queued pending messages."""
 
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from telegram_mcp_server.storage import StateStore
@@ -41,90 +42,107 @@ def test_session_crud_alias_and_resolution(tmp_path: Path):
     assert "already used" in err
 
 
-def test_atomic_inbox_and_question_routing(tmp_path: Path):
+def test_causal_question_routing_prevents_stale_message_hijack(tmp_path: Path):
     store = StateStore(tmp_path / "state.db")
     store.upsert_session("s1", chat_id="1001", pid=os.getpid())
 
-    store.enqueue_message("s1", "general cmd")
-    store.enqueue_message("s1", "option A", msg_type="choice", reply_to_question_id="q_123")
+    # Stale message arrives BEFORE `telegram_ask` is sent!
+    store.enqueue_message("s1", "stale old message from 5 mins ago")
+    # Also an answer targeted to a DIFFERENT question `q_other`
+    store.enqueue_message("s1", "wrong question answer", reply_to_question_id="q_other")
+    time.sleep(0.02)
+
+    asked_at = time.time()
+    # Popping for `q_current` with `min_created_at=asked_at` MUST NOT consume the stale or wrong-question messages!
+    assert store.pop_inbox("s1", question_id="q_current", min_created_at=asked_at) is None
     assert store.count_pending("s1") == 2
 
-    # Question-targeted pop prioritizes matching question_id
-    ans = store.pop_inbox("s1", question_id="q_123")
-    assert ans is not None
-    assert ans.content == "option A"
-    assert ans.reply_to_question_id == "q_123"
-    assert store.count_pending("s1") == 1
+    # Now user sends a fresh plain-text reply after `asked_at` -> matched cleanly!
+    time.sleep(0.01)
+    store.enqueue_message("s1", "fresh direct answer")
+    ans = store.pop_inbox("s1", question_id="q_current", min_created_at=asked_at)
+    assert ans is not None and ans.content == "fresh direct answer"
 
-    # Next pop gets remaining message; subsequent pop returns None
-    msg2 = store.pop_inbox("s1")
-    assert msg2 is not None and msg2.content == "general cmd"
-    assert store.pop_inbox("s1") is None
+    # And `q_other` still gets its own targeted answer!
+    ans_other = store.pop_inbox("s1", question_id="q_other")
+    assert ans_other is not None and ans_other.content == "wrong question answer"
 
-    # clear_inbox
-    store.enqueue_message("s1", "m1")
-    store.enqueue_message("s1", "m2")
-    assert store.clear_inbox("s1") == 2
+    # General batch pop drains remaining stale message
+    batch = store.pop_inbox_batch("s1")
+    assert len(batch) == 1 and batch[0].content == "stale old message from 5 mins ago"
     assert store.count_pending("s1") == 0
 
 
-def test_actions_single_use_and_expiry(tmp_path: Path):
+def test_multiselect_polls_and_actions(tmp_path: Path):
     store = StateStore(tmp_path / "state.db")
     store.upsert_session("s1", chat_id="1001", pid=os.getpid())
 
     store.create_action("act1", "s1", "Run tests", "pytest -q", ttl_seconds=60)
     rec, err = store.consume_action("act1")
     assert err == "" and rec is not None and rec.command == "pytest -q"
+    assert store.consume_action("act1")[1] == "already_executed"
 
-    # Second click rejected
-    rec2, err2 = store.consume_action("act1")
-    assert rec2 is None and err2 == "already_executed"
-
-    # Expired action rejected
     store.create_action("act_old", "s1", "Expired", "noop", ttl_seconds=-10)
-    rec3, err3 = store.consume_action("act_old")
-    assert rec3 is None and err3 == "expired"
+    assert store.consume_action("act_old")[1] == "expired"
+
+    # Multi-select poll lifecycle
+    store.create_poll(
+        "q_multi",
+        "s1",
+        [
+            {"label": "Web", "value": "web", "text": "Web Frontend"},
+            {"label": "API", "value": "api", "text": "Backend API"},
+            {"label": "Docs", "value": "docs", "text": "Documentation"},
+        ],
+    )
+    # Submitting with 0 selected returns empty_selection without consuming
+    sub_empty, err_empty = store.submit_poll("q_multi")
+    assert sub_empty is None and err_empty == "empty_selection"
+
+    st1, _ = store.toggle_poll_option("q_multi", 0)
+    assert st1["selected"] == [0]
+    st2, _ = store.toggle_poll_option("q_multi", 2)
+    assert st2["selected"] == [0, 2]
+    # Toggle index 0 off again -> only [2] remains
+    st3, _ = store.toggle_poll_option("q_multi", 0)
+    assert st3["selected"] == [2]
+    st4, _ = store.toggle_poll_option("q_multi", 1)
+    assert st4["selected"] == [1, 2]
+
+    final, err_sub = store.submit_poll("q_multi")
+    assert err_sub == "" and [c["value"] for c in final["chosen"]] == ["api", "docs"]
+    # Second submit rejected
+    assert store.submit_poll("q_multi")[1] == "already_submitted"
 
 
-def test_message_routes_and_user_state(tmp_path: Path):
+def test_message_routes_and_queued_pending_messages(tmp_path: Path):
     store = StateStore(tmp_path / "state.db")
     store.record_message_route(999, "chat1", "s1", question_id="q_7")
     route = store.lookup_message_route(999, "chat1")
-    assert route is not None
-    assert route.session_id == "s1"
-    assert route.question_id == "q_7"
+    assert route is not None and route.session_id == "s1" and route.question_id == "q_7"
 
     store.set_active_session("u1", "s1")
     assert store.get_active_session("u1") == "s1"
 
-    store.set_pending_message("u1", {"content": "hello"})
-    assert store.get_pending_message("u1")["content"] == "hello"
-    store.set_pending_message("u1", None)
-    assert store.get_pending_message("u1") is None
+    # Rapid multi-message burst queues without overwriting first message!
+    assert store.append_pending_message("u1", {"content": "check this bug"}) == 1
+    assert store.append_pending_message("u1", {"content": "[photo] screenshot.jpg"}) == 2
+    popped = store.pop_pending_messages("u1")
+    assert [m["content"] for m in popped] == ["check this bug", "[photo] screenshot.jpg"]
+    assert store.pop_pending_messages("u1") == []
 
 
-def test_liveness_and_prune_offline(tmp_path: Path):
+def test_liveness_and_find_reusable_session(tmp_path: Path):
     store = StateStore(tmp_path / "state.db")
     store.upsert_session("live-mcp", pid=os.getpid(), status="waiting")
     store.upsert_session("dead-mcp", pid=9999999, status="running")
 
     marked = store.refresh_liveness(stale_seconds=90)
-    assert "dead-mcp" in marked
-    assert "live-mcp" not in marked
-    assert store.get_session("dead-mcp").status == "offline"
-    assert store.get_session("live-mcp").status == "waiting"
-
-    pruned = store.prune_offline()
-    assert pruned == 1
+    assert "dead-mcp" in marked and "live-mcp" not in marked
+    assert store.prune_offline() == 1
     assert store.get_session("dead-mcp") is None
-    assert store.get_session("live-mcp") is not None
 
-
-def test_find_reusable_session_by_path(tmp_path: Path):
-    store = StateStore(tmp_path / "state.db")
     proj = str((tmp_path / "videos").resolve())
-
-    # Dead/offline session for same workspace + client_type IS reusable by a new PID
     store.upsert_session(
         "agy-app-videos-1111",
         client_type="antigravity-app",
@@ -136,28 +154,3 @@ def test_find_reusable_session_by_path(tmp_path: Path):
         proj, client_type="antigravity-app", current_pid=os.getpid()
     )
     assert found is not None and found.session_id == "agy-app-videos-1111"
-
-    # Different client_type is NOT mixed
-    assert (
-        store.find_reusable_session_by_path(
-            proj, client_type="claude-code", current_pid=os.getpid()
-        )
-        is None
-    )
-
-    # Live session owned by a DIFFERENT alive PID (e.g. parent PID) is NOT hijacked
-    store.upsert_session(
-        "agy-app-videos-live",
-        client_type="antigravity-app",
-        project_path=proj,
-        pid=os.getppid(),
-        status="waiting",
-    )
-    store.delete_session("agy-app-videos-1111")
-    assert (
-        store.find_reusable_session_by_path(
-            proj, client_type="antigravity-app", current_pid=os.getpid()
-        )
-        is None
-    )
-

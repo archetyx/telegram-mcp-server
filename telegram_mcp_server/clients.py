@@ -32,27 +32,32 @@ class ClientStatus:
 
 
 def detect_server_launch_command() -> tuple[str, list[str]]:
-    """Determine best command + args to spawn `telegram-mcp-server`.
+    """Determine best persistent command + args to spawn `telegram-mcp-server`.
 
-    Uses an absolute binary path when found so GUI Desktop Apps (Antigravity,
-    Claude Desktop, Codex App on macOS/Windows) don't fail with ENOENT under a
-    minimal launchd/GUI PATH.
+    Uses an absolute binary path when permanently installed (`uv tool install`,
+    `pipx`, `pip`), and falls back to `uvx telegram-mcp-server>=2.0.0` when invoked
+    from an ephemeral `uvx` cache environment so GUI Desktop Apps never point to
+    a temporary cache directory.
     """
-    exe = shutil.which("telegram-mcp-server")
-    if exe:
-        return os.path.abspath(exe), []
-    local_bin = Path.home() / ".local" / "bin" / (
-        "telegram-mcp-server.exe" if os.name == "nt" else "telegram-mcp-server"
+    local_bin = (
+        Path.home()
+        / ".local"
+        / "bin"
+        / ("telegram-mcp-server.exe" if os.name == "nt" else "telegram-mcp-server")
     )
     if local_bin.exists():
         return str(local_bin), []
+
+    exe = shutil.which("telegram-mcp-server")
+    if exe:
+        abs_exe = os.path.abspath(exe)
+        norm = abs_exe.replace("\\", "/")
+        if "archive-v0" not in norm and "/.cache/uv/" not in norm:
+            return abs_exe, []
+
     uvx = shutil.which("uvx")
     if uvx:
-        return os.path.abspath(uvx), [
-            "--from",
-            "git+https://github.com/archetyx/telegram-mcp-server.git",
-            "telegram-mcp-server",
-        ]
+        return os.path.abspath(uvx), ["telegram-mcp-server>=2.0.0"]
     return sys.executable, ["-m", "telegram_mcp_server"]
 
 
@@ -83,7 +88,13 @@ def get_claude_desktop_config_path() -> Path:
     """Standalone Claude Desktop chat/cowork app config path."""
     system = platform.system()
     if system == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+        return (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Claude"
+            / "claude_desktop_config.json"
+        )
     if system == "Windows":
         appdata = os.getenv("APPDATA") or str(Path.home() / "AppData" / "Roaming")
         return Path(appdata) / "Claude" / "claude_desktop_config.json"
@@ -126,7 +137,9 @@ def _detect_antigravity_installed() -> tuple[bool, str]:
     found: list[str] = []
     if shutil.which("agy"):
         found.append("agy CLI")
-    if (Path.home() / ".gemini" / "config").exists() or (Path.home() / ".gemini" / "antigravity").exists():
+    if (Path.home() / ".gemini" / "config").exists() or (
+        Path.home() / ".gemini" / "antigravity"
+    ).exists():
         found.append("Antigravity App/Config")
     if platform.system() == "Darwin" and Path("/Applications/Antigravity.app").exists():
         if "Antigravity App" not in found:
@@ -237,7 +250,7 @@ def _build_env_dict(
     bot_token: str,
     chat_id: str,
     *,
-    include_secrets: bool = True,
+    include_secrets: bool = False,
     client_hint: str | None = None,
 ) -> dict[str, str]:
     env: dict[str, str] = {}
@@ -245,6 +258,7 @@ def _build_env_dict(
         if bot_token:
             env["TELEGRAM_BOT_TOKEN"] = bot_token
         if chat_id:
+            env["TELEGRAM_USER_ID"] = chat_id
             env["TELEGRAM_CHAT_ID"] = chat_id
     if client_hint:
         env["TELEGRAM_CLIENT"] = client_hint
@@ -258,26 +272,25 @@ def configure_antigravity(
     scope: str = "user",
     command: str | None = None,
     args: list[str] | None = None,
-    include_secrets: bool | None = None,
+    include_secrets: bool = False,
     config_path: Path | None = None,
 ) -> Path:
-    """Configure Antigravity Desktop App, IDE, and `agy` CLI."""
+    """Configure Antigravity Desktop App, IDE, and `agy` CLI (zero plaintext secrets by default)."""
     cmd, default_args = detect_server_launch_command()
     path = config_path or get_antigravity_config_path(scope)
-    secrets_flag = (scope == "user") if include_secrets is None else include_secrets
     data = _load_json(path)
     data.setdefault("mcpServers", {})
     entry: dict[str, Any] = {
         "command": command or cmd,
         "args": args if args is not None else default_args,
     }
-    env = _build_env_dict(bot_token, chat_id, include_secrets=secrets_flag)
+    env = _build_env_dict(bot_token, chat_id, include_secrets=include_secrets)
     if env:
         entry["env"] = env
     data["mcpServers"]["telegram"] = entry
     saved = _save_json(path, data)
 
-    # Also sync legacy ~/.gemini/antigravity/mcp_config.json if it already exists (pre-2.0 / IDE)
+    # Also sync legacy ~/.gemini/antigravity/mcp_config.json if it already exists
     if scope == "user" and config_path is None:
         legacy_path = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
         if legacy_path.exists():
@@ -296,21 +309,20 @@ def configure_claude_code(
     scope: str = "user",
     command: str | None = None,
     args: list[str] | None = None,
-    include_secrets: bool | None = None,
+    include_secrets: bool = False,
     config_path: Path | None = None,
     settings_path: Path | None = None,
 ) -> tuple[Path, Path | None]:
     """Configure Claude Code (CLI + Desktop App) and long MCP timeout settings."""
     cmd, default_args = detect_server_launch_command()
     path = config_path or get_claude_code_config_path(scope)
-    secrets_flag = (scope == "user") if include_secrets is None else include_secrets
     data = _load_json(path)
     data.setdefault("mcpServers", {})
     entry: dict[str, Any] = {
         "command": command or cmd,
         "args": args if args is not None else default_args,
     }
-    env = _build_env_dict(bot_token, chat_id, include_secrets=secrets_flag)
+    env = _build_env_dict(bot_token, chat_id, include_secrets=include_secrets)
     if env:
         entry["env"] = env
     data["mcpServers"]["telegram"] = entry
@@ -335,6 +347,7 @@ def configure_claude_desktop(
     *,
     command: str | None = None,
     args: list[str] | None = None,
+    include_secrets: bool = False,
     config_path: Path | None = None,
 ) -> Path:
     """Configure standalone Claude Desktop app with desktop-safe client hint."""
@@ -346,7 +359,7 @@ def configure_claude_desktop(
         "command": command or cmd,
         "args": args if args is not None else default_args,
         "env": _build_env_dict(
-            bot_token, chat_id, include_secrets=True, client_hint="claude-desktop"
+            bot_token, chat_id, include_secrets=include_secrets, client_hint="claude-desktop"
         ),
     }
     return _save_json(path, data)
@@ -359,13 +372,12 @@ def configure_codex(
     scope: str = "user",
     command: str | None = None,
     args: list[str] | None = None,
-    include_secrets: bool | None = None,
+    include_secrets: bool = False,
     config_path: Path | None = None,
 ) -> Path:
     """Configure Codex Desktop App & Codex CLI (~/.codex/config.toml)."""
     cmd, default_args = detect_server_launch_command()
     path = config_path or get_codex_config_path(scope)
-    secrets_flag = (scope == "user") if include_secrets is None else include_secrets
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         try:
@@ -381,7 +393,7 @@ def configure_codex(
         "args": args if args is not None else default_args,
         "tool_timeout_sec": 604800,
     }
-    env = _build_env_dict(bot_token, chat_id, include_secrets=secrets_flag)
+    env = _build_env_dict(bot_token, chat_id, include_secrets=include_secrets)
     if env:
         entry["env"] = env
     data["mcp_servers"]["telegram"] = entry
@@ -398,19 +410,18 @@ def configure_codex(
 
 DEFAULT_TGBOT_SKILL = """---
 name: tgbot
-description: Activate Telegram Remote Control Mode (/tgbot [optional task] or /tgbot once <task>). Connects immediately without extra exploration, reports with clickable buttons, and optionally loops via telegram_wait.
+description: Activate Telegram Mobile Bridge (/tgbot [optional task] or /tgbot once <task>). Delivers Markdown summaries, collapsible details, screenshots/documents, URL buttons, and interactive multiple-choice prompts cleanly without infinite loops.
 ---
 
-# `/tgbot` — Telegram Remote Control Mode
+# `/tgbot` — Telegram Mobile I/O Bridge
 
 Act immediately (do NOT explore files or inspect tool schemas first):
 1. Immediately call `telegram_register_session(project_path="<current workspace absolute path>")`.
-2. If the user prefixed with `once` / `report` (e.g. `/tgbot once <task>`): execute the task, call `telegram_report(...)`, and STOP without calling `telegram_wait`.
-3. If the user gave a task after `/tgbot`: execute it (using `telegram_ask` for decisions/approvals and `telegram_check_inbox` mid-flight), then report via `telegram_report(event="completed", summary=..., details=..., actions=[...])`.
-4. If the user typed `/tgbot` with no task: immediately call `telegram_report(event="info", summary="✅ 会话已接入 Telegram 远程控制，随时可发指令", actions=[...])` with 2-3 starter buttons.
-5. Immediately enter `telegram_wait(mode="unattended")`.
-6. If `telegram_wait` returns `[WAIT_CHUNK_TIMEOUT]`, do NOT re-send any report — silently call `telegram_wait(mode="unattended")` again.
-7. Exit cleanly when `[EXIT_REMOTE_MODE]` or `[WAIT_INTERRUPTED]` is received.
+2. If the user prefixed with `once` / `report` (e.g. `/tgbot once <task>`): execute the task, use `telegram_ask` if a decision is needed, send results via `telegram_report(event="completed", summary=..., details=..., files=[...])` (no callback `actions`), and STOP without calling `telegram_wait`.
+3. If the user gave a task after `/tgbot`: execute it (using `telegram_ask` for single/multi-select decisions or approvals and `telegram_check_inbox` mid-flight), then report via `telegram_report(event="completed", summary=..., details=..., files=[...], actions=[...])`.
+4. If the user typed `/tgbot` with no task: immediately call `telegram_report(event="info", summary="✅ 会话已接入 Telegram 移动交互桥，随时可派发指令", actions=[...])` with 2-3 starter buttons.
+5. Call `telegram_wait(mode="unattended")`.
+6. Stop immediately and return to normal local chat when `[EXIT_REMOTE_MODE]`, `[WAIT_TIMEOUT]`, or `[WAIT_INTERRUPTED]` is returned.
 """
 
 
@@ -437,7 +448,7 @@ def _build_slash_prompt_file(skill_text: str) -> str:
             body = parts[2].lstrip()
     return (
         "---\n"
-        "description: Enter Telegram Remote Control Mode (/tgbot [optional task])\n"
+        "description: Enter Telegram Mobile Bridge Mode (/tgbot [optional task])\n"
         "---\n\n"
         f"{body}\n\n"
         "User task argument (if any): $ARGUMENTS\n"
@@ -458,7 +469,6 @@ def install_companion_skills(
     extra_files: list[tuple[Path, str]] = []
 
     if "antigravity" in chosen:
-        # Official Antigravity 2.0 global skills directory (activates `/tgbot` directly!)
         skill_dirs.append(home / ".gemini" / "config" / "skills" / "tgbot")
         skill_dirs.append(home / ".agents" / "skills" / "tgbot")
         if (home / ".gemini" / "antigravity").exists():
@@ -488,19 +498,17 @@ def install_companion_skills(
     return installed
 
 
-def format_quick_add_commands(bot_token: str = "<BOT_TOKEN>", chat_id: str = "<CHAT_ID>") -> str:
-    """Return up-to-date 2026 CLI registration snippets for Antigravity, Claude Code, and Codex."""
+def format_quick_add_commands() -> str:
+    """Return secure CLI registration snippets (credentials stay in 0600 ~/.telegram-mcp/config.json)."""
     cmd, args = detect_server_launch_command()
     launch_str = " ".join([cmd, *args])
     return (
+        "# First bind your private Bot Token & User ID securely (0600 ~/.telegram-mcp/config.json):\n"
+        "telegram-mcp-server setup\n\n"
         "# Antigravity CLI & Desktop App (writes ~/.gemini/config/mcp_config.json):\n"
         f"agy mcp add telegram {launch_str}\n\n"
         "# Claude Code CLI & Desktop App:\n"
-        f"claude mcp add --transport stdio telegram "
-        f"--env TELEGRAM_BOT_TOKEN={bot_token} --env TELEGRAM_CHAT_ID={chat_id} "
-        f"-- {launch_str}\n\n"
+        f"claude mcp add --transport stdio telegram -- {launch_str}\n\n"
         "# Codex CLI & Desktop App:\n"
-        f"codex mcp add telegram "
-        f"--env TELEGRAM_BOT_TOKEN={bot_token} --env TELEGRAM_CHAT_ID={chat_id} "
-        f"-- {launch_str}"
+        f"codex mcp add telegram -- {launch_str}"
     )

@@ -26,8 +26,11 @@ async def run_mcp_server(
     settings: Settings | None = None,
 ) -> None:
     """Run MCP server (stdio or streamable-http) alongside resilient Bot leader election."""
-    configure_logging(to_stderr=True)
     cfg = settings or load_settings()
+    configure_logging(
+        to_stderr=True,
+        extra_secrets=(cfg.bot_token,) if cfg.bot_token else (),
+    )
     store = StateStore()
     api = TelegramClient(cfg.bot_token, store=store)
     mcp, runtime = create_mcp_server(cfg, store, api, transport_mode=transport)
@@ -36,15 +39,19 @@ async def run_mcp_server(
     bot_task: asyncio.Task[None] | None = None
 
     if enable_bot and cfg.bot_token and cfg.primary_chat_id:
-        bot_hub = TelegramBotHub(cfg, store, api)
+        try:
+            cfg.validate()
+            bot_hub = TelegramBotHub(cfg, store, api)
 
-        async def _leader_fn() -> None:
-            await bot_hub.run_polling(stop_event=stop_event)
+            async def _leader_fn() -> None:
+                await bot_hub.run_polling(stop_event=stop_event)
 
-        bot_task = asyncio.create_task(
-            run_with_leader_election(_leader_fn, stop_event=stop_event),
-            name="telegram-bot-failover",
-        )
+            bot_task = asyncio.create_task(
+                run_with_leader_election(_leader_fn, stop_event=stop_event),
+                name="telegram-bot-failover",
+            )
+        except ValueError as exc:
+            logger.error("Telegram Bot polling disabled due to security check: %s", exc)
     elif enable_bot:
         logger.warning(
             "Telegram credentials not configured; MCP server started without Telegram Bot polling. "
